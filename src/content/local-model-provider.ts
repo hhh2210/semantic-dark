@@ -80,7 +80,10 @@ export const localModelProvider: AssetDecisionProvider = {
         : parent
           ? compositeSrgb(parent, fallbackBackdrop)
           : fallbackBackdrop;
-    const relayedAllowed = allowed.filter((action) => RELAY_ACTIONS.includes(action));
+    // The companion previews `diagram` as a palette recolor. When the page can
+    // only get the uniform CSS filter, that preview is not what would be shown.
+    const relayedAllowed = allowed.filter((action) => RELAY_ACTIONS.includes(action) &&
+      !(action === 'diagram' && observation.diagramRendering === 'css-filter'));
     if (!relayedAllowed.includes('keep') || relayedAllowed.length < 2) return null;
     return chrome.runtime.sendMessage({
       type: 'semantic-dark:asset-decision',

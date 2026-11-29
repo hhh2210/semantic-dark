@@ -1,4 +1,7 @@
-import {DEFAULT_DARK_BACKGROUND, parseCssColor} from '../color';
+import {DEFAULT_DARK_BACKGROUND, parseCssColor, relativeLuminance} from '../color';
+
+/** Below this source-background luminance a uniform inversion would brighten the image. */
+const MIN_INVERTIBLE_BACKGROUND_LUMINANCE = 0.5;
 import {recolorRasterDiagram} from '../raster/index';
 import {decideAsset, type AssetDecision, type AssetDecisionProvider, type AssetObservation} from '../vision/action-policy';
 import {
@@ -195,7 +198,10 @@ export class ImageThemeEngine {
         if (this.mappingPaused) { this.pendingImages.add(image); return; }
         if (imageIdentity(image) !== identity) { this.retryStaleImage(image, generation); return; }
         const decodedSource = fetched.source;
-        observation = this.withActionHidden(image, () => this.observe(image, decodedSource));
+        observation = {
+          ...this.withActionHidden(image, () => this.observe(image, decodedSource)),
+          diagramRendering: 'css-filter',
+        };
       }
       // Contextual logo decisions must not consume the temporary transparent base.
       if (document.documentElement.hasAttribute('data-semantic-dark-prepaint') &&
@@ -218,8 +224,16 @@ export class ImageThemeEngine {
       if (decision.action === 'diagram' && isCrossOriginRelayed) {
         const darkBackground = parseCssColor(this.config.background) ?? DEFAULT_DARK_BACKGROUND;
         const probe = recolorRasterDiagram(observation.pixels, darkBackground);
-        if (probe.report.status === 'recolored') {
+        // The probe also accepts dark-background diagrams (it maps them onto the
+        // dark canvas), but the CSS filter would turn those light.
+        const sourceBackground = probe.report.palette.find((entry) => entry.primaryBackground)?.source;
+        const lightSource = sourceBackground !== undefined &&
+          relativeLuminance(sourceBackground) >= MIN_INVERTIBLE_BACKGROUND_LUMINANCE;
+        if (probe.report.status === 'recolored' && lightSource) {
           crossOriginRasterStatus = 'css-fallback:cross-origin';
+        } else if (probe.report.status === 'recolored') {
+          effectiveDecision = {action: 'keep', authority: 'fallback', reason: 'cross-origin-diagram-not-light'};
+          crossOriginRasterStatus = 'abstained:not-light-background';
         } else {
           // Raster safety gate abstained: never apply blind CSS inversion;
           // fall back to dim only when the underlying policy is dim, else keep.
@@ -233,7 +247,10 @@ export class ImageThemeEngine {
         }
       }
       this.apply(image, observation.classification, effectiveDecision, crossOriginRasterStatus);
-      if (observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01) {
+      // Any decision that read the backdrop must be refreshed when it changes:
+      // transparent logos (numeric constraint) and every provider decision.
+      if (provider !== undefined ||
+          (observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01)) {
         this.contexts.set(image, imageContextKey(image));
         this.watchAncestors(image);
       }

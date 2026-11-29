@@ -15,6 +15,12 @@ export interface AssetObservation {
   elementBackground: string;
   parentBackground: string;
   simpleBackdrop?: boolean;
+  /**
+   * How a `diagram` action would be rendered. Relayed cross-origin images can
+   * only use the uniform CSS filter, which a palette-recolor preview does not
+   * represent.
+   */
+  diagramRendering?: 'raster' | 'css-filter';
 }
 
 export interface AssetDecision {
