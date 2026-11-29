@@ -1,10 +1,15 @@
-import {parseCssColor} from '../color';
+import {DEFAULT_DARK_BACKGROUND, parseCssColor, relativeLuminance} from '../color';
+
+/** Below this source-background luminance a uniform inversion would brighten the image. */
+const MIN_INVERTIBLE_BACKGROUND_LUMINANCE = 0.5;
+import {recolorRasterDiagram} from '../raster/index';
 import {decideAsset, type AssetDecision, type AssetDecisionProvider, type AssetObservation} from '../vision/action-policy';
 import {
   classifyVisualResource,
   refineVisualResourceClassification,
   type VisualResourceClassification,
 } from '../vision/index';
+import type {FetchImageResponse} from '../image-fetch-relay';
 import type {ThemeConfig} from '../types';
 import {transformDiagramImage} from './raster-image';
 import {RasterWorkerClient} from './raster-worker-client';
@@ -27,6 +32,7 @@ const IMAGE_STYLE = `
 img[${GUARD_ATTRIBUTE}] { transition: none !important; }
 img[${FILTER_ATTRIBUTE}="dim"]:not([${READ_ATTRIBUTE}]) { filter: brightness(.82) contrast(1.04) !important; }
 img[${FILTER_ATTRIBUTE}="recolor"]:not([${READ_ATTRIBUTE}]) { filter: brightness(0) invert(.92) !important; }
+img[${FILTER_ATTRIBUTE}="diagram-filter"]:not([${READ_ATTRIBUTE}]) { filter: invert(.88) hue-rotate(180deg) contrast(1.04) !important; }
 :root[data-semantic-dark-active] img[${FILTER_ATTRIBUTE}="backplate"]:not([data-semantic-dark-updating]):not([${READ_ATTRIBUTE}]) { background-color: white !important; }
 `;
 
@@ -173,6 +179,7 @@ export class ImageThemeEngine {
   }
 
   private async analyze(image: HTMLImageElement, generation: number): Promise<void> {
+    let fetched: DecodedImageSource | null = null;
     try {
       if (!image.complete) await image.decode();
       if (!this.config.enabled || generation !== this.generation || this.rasterAbort.signal.aborted) return;
@@ -180,7 +187,22 @@ export class ImageThemeEngine {
       if (this.mappingPaused) { this.pendingImages.add(image); return; }
       const identity = imageIdentity(image);
       const context = imageContextKey(image);
-      const observation = this.withActionHidden(image, () => this.observe(image));
+      let observation: AssetObservation;
+      try {
+        observation = this.withActionHidden(image, () => this.observe(image));
+      } catch (observeError) {
+        if (!isTaintedCanvasError(observeError)) throw observeError;
+        fetched = await fetchCrossOriginImageSource(image, this.rasterAbort.signal);
+        if (!fetched) return;
+        if (!this.config.enabled || generation !== this.generation || this.rasterAbort.signal.aborted) return;
+        if (this.mappingPaused) { this.pendingImages.add(image); return; }
+        if (imageIdentity(image) !== identity) { this.retryStaleImage(image, generation); return; }
+        const decodedSource = fetched.source;
+        observation = {
+          ...this.withActionHidden(image, () => this.observe(image, decodedSource)),
+          diagramRendering: 'css-filter',
+        };
+      }
       // Contextual logo decisions must not consume the temporary transparent base.
       if (document.documentElement.hasAttribute('data-semantic-dark-prepaint') &&
           observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01) {
@@ -196,14 +218,51 @@ export class ImageThemeEngine {
         // not on transient pre-paint colors. Only a contextual provider consumes these.
         ((!provider && decision.authority !== 'constraint') || imageContextKey(image) === context);
       if (!current()) { this.retryStaleImage(image, generation); return; }
-      this.apply(image, observation.classification, decision);
-      if (observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01) {
+      const isCrossOriginRelayed = fetched !== null;
+      let effectiveDecision = decision;
+      let crossOriginRasterStatus: string | undefined;
+      if (decision.action === 'diagram' && isCrossOriginRelayed) {
+        const darkBackground = parseCssColor(this.config.background) ?? DEFAULT_DARK_BACKGROUND;
+        const probe = recolorRasterDiagram(observation.pixels, darkBackground);
+        // The probe also accepts dark-background diagrams (it maps them onto the
+        // dark canvas), but the CSS filter would turn those light.
+        const sourceBackground = probe.report.palette.find((entry) => entry.primaryBackground)?.source;
+        const lightSource = sourceBackground !== undefined &&
+          relativeLuminance(sourceBackground) >= MIN_INVERTIBLE_BACKGROUND_LUMINANCE;
+        if (probe.report.status === 'recolored' && lightSource) {
+          crossOriginRasterStatus = 'css-fallback:cross-origin';
+        } else if (probe.report.status === 'recolored') {
+          effectiveDecision = {action: 'keep', authority: 'fallback', reason: 'cross-origin-diagram-not-light'};
+          crossOriginRasterStatus = 'abstained:not-light-background';
+        } else {
+          // Raster safety gate abstained: never apply blind CSS inversion;
+          // fall back to dim only when the underlying policy is dim, else keep.
+          const fallbackAction = observation.classification.policy === 'dim' ? 'dim' : 'keep';
+          effectiveDecision = {
+            action: fallbackAction,
+            authority: 'fallback',
+            reason: `cross-origin-raster-abstained:${probe.report.reason ?? 'unknown'}`,
+          };
+          crossOriginRasterStatus = `abstained:${probe.report.reason ?? 'unknown'}`;
+        }
+      }
+      this.apply(image, observation.classification, effectiveDecision, crossOriginRasterStatus);
+      // Any decision that read the backdrop must be refreshed when it changes:
+      // transparent logos (numeric constraint) and every provider decision.
+      if (provider !== undefined ||
+          (observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01)) {
         this.contexts.set(image, imageContextKey(image));
         this.watchAncestors(image);
       }
-      if (decision.action === 'diagram') await this.applyRasterDiagram(image, current, generation);
+      // Never write relayed cross-origin bytes back into a page-origin blob URL
+      // where page script could read them; relayed diagrams use the gated CSS filter.
+      if (effectiveDecision.action === 'diagram' && !isCrossOriginRelayed) {
+        await this.applyRasterDiagram(image, current, generation);
+      }
     } catch {
-      // Cross-origin/tainted and undecodable resources are intentionally kept.
+      // Unreachable/tainted and undecodable resources are intentionally kept.
+    } finally {
+      fetched?.dispose();
     }
   }
 
@@ -263,7 +322,7 @@ export class ImageThemeEngine {
     }, 100));
   }
 
-  private observe(image: HTMLImageElement): AssetObservation {
+  private observe(image: HTMLImageElement, decodedSource?: CanvasImageSource): AssetObservation {
     const scale = Math.min(1, 128 / Math.max(image.naturalWidth, image.naturalHeight));
     const width = Math.max(1, Math.round(image.naturalWidth * scale));
     const height = Math.max(1, Math.round(image.naturalHeight * scale));
@@ -272,10 +331,14 @@ export class ImageThemeEngine {
     canvas.height = height;
     const context = canvas.getContext('2d', {willReadFrequently: true});
     if (!context) throw new Error('2D canvas unavailable');
-    context.drawImage(image, 0, 0, width, height);
+    context.drawImage(decodedSource ?? image, 0, 0, width, height);
     const pixels = context.getImageData(0, 0, width, height);
     const classification = refineVisualResourceClassification(
-      classifyVisualResource(pixels, {maxSamples: 4096}),
+      classifyVisualResource(pixels, {
+        maxSamples: 4096,
+        sourceWidth: image.naturalWidth,
+        sourceHeight: image.naturalHeight,
+      }),
       {
         alternativeText: image.alt,
         title: image.title,
@@ -285,27 +348,43 @@ export class ImageThemeEngine {
     );
     return {
       schema: 'semantic-dark.asset-decision.v1', source: image.currentSrc || image.src,
-      pixels, classification, canvasBackground: this.config.background,
+      pixels, naturalWidth: image.naturalWidth, naturalHeight: image.naturalHeight,
+      classification, canvasBackground: this.config.background,
       elementBackground: getComputedStyle(image).backgroundColor,
       parentBackground: image.parentElement ? getComputedStyle(image.parentElement).backgroundColor : '',
       simpleBackdrop: classification.kind === 'icon' && hasSimpleImageBackdrop(image),
     };
   }
 
-  private apply(image: HTMLImageElement, classification: VisualResourceClassification, decision: AssetDecision): void {
+  private apply(
+    image: HTMLImageElement,
+    classification: VisualResourceClassification,
+    decision: AssetDecision,
+    crossOriginRasterStatus?: string,
+  ): void {
     image.removeAttribute(FILTER_ATTRIBUTE);
+    image.removeAttribute(RASTER_ATTRIBUTE);
     image.setAttribute(KIND_ATTRIBUTE, `${classification.kind}:${classification.confidence.toFixed(2)}`);
     this.touched.add(image);
     image.setAttribute(REASON_ATTRIBUTE, decision.reason);
     image.setAttribute(ACTION_ATTRIBUTE, `${decision.authority}:${decision.action}`);
     if (decision.action === 'dim' || decision.action === 'monochrome' || decision.action === 'backplate') {
       image.setAttribute(FILTER_ATTRIBUTE, decision.action === 'monochrome' ? 'recolor' : decision.action);
+    } else if (decision.action === 'diagram' && crossOriginRasterStatus === 'css-fallback:cross-origin') {
+      image.setAttribute(FILTER_ATTRIBUTE, 'diagram-filter');
     }
-    // Diagrams are deliberately left untouched here. They need palette/region
-    // rewriting, not the whole-image filter that caused the original problem.
+    if (crossOriginRasterStatus) {
+      image.setAttribute(RASTER_ATTRIBUTE, crossOriginRasterStatus);
+    }
+    // Same-origin diagrams are rewritten asynchronously via the raster worker;
+    // cross-origin relayed diagrams stay on gated CSS filter so pixels never leak to the page.
   }
 
-  private async applyRasterDiagram(image: HTMLImageElement, isCurrent: () => boolean, generation: number): Promise<void> {
+  private async applyRasterDiagram(
+    image: HTMLImageElement,
+    isCurrent: () => boolean,
+    generation: number,
+  ): Promise<void> {
     const signal = this.rasterAbort.signal;
     const transformed = await transformDiagramImage(
       image,
@@ -388,4 +467,61 @@ function imageContextKey(image: HTMLImageElement): string {
     image.style.backgroundColor, image.style.backgroundImage,
     image.style.getPropertyValue('--semantic-dark-background'),
     image.parentElement ? getComputedStyle(image.parentElement).backgroundColor : '', ...ancestors]);
+}
+
+interface DecodedImageSource {
+  source: CanvasImageSource;
+  dispose(): void;
+}
+
+function isTaintedCanvasError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if ('name' in error && error.name === 'SecurityError') return true;
+  if ('message' in error && typeof error.message === 'string') {
+    return /tainted|cross-origin|SecurityError/i.test(error.message);
+  }
+  return false;
+}
+
+async function fetchCrossOriginImageSource(
+  image: HTMLImageElement,
+  signal: AbortSignal,
+): Promise<DecodedImageSource | null> {
+  if (signal.aborted) return null;
+  if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') return null;
+  const rawUrl = image.currentSrc || image.src;
+  if (!rawUrl) return null;
+  let parsed: URL;
+  try { parsed = new URL(rawUrl, location.href); } catch { return null; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  const response = await chrome.runtime.sendMessage({
+    type: 'semantic-dark:fetch-image',
+    url: parsed.href,
+  }) as FetchImageResponse | null | undefined;
+  if (signal.aborted || !response || typeof response.base64 !== 'string' || typeof response.mimeType !== 'string') {
+    return null;
+  }
+  const binary = atob(response.base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const blob = new Blob([bytes], {type: response.mimeType});
+
+  if (typeof createImageBitmap === 'function' && response.mimeType !== 'image/svg+xml') {
+    const bitmap = await createImageBitmap(blob);
+    if (signal.aborted) { bitmap.close(); return null; }
+    return {source: bitmap, dispose: () => bitmap.close()};
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
+  const decoded = new Image();
+  decoded.src = objectUrl;
+  try {
+    await decoded.decode();
+    if (signal.aborted) { URL.revokeObjectURL(objectUrl); return null; }
+    return {source: decoded, dispose: () => URL.revokeObjectURL(objectUrl)};
+  } catch {
+    URL.revokeObjectURL(objectUrl);
+    return null;
+  }
 }

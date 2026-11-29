@@ -42,6 +42,31 @@ describe('asset action decision boundary', () => {
     expect(allowedAssetActions({...observation().classification, kind: 'photo'})).toEqual(['keep', 'dim']);
   });
 
+  it('allows diagram action on flat white-paper screenshots for System 1 while blocking shaded products on white', () => {
+    const base = observation().classification;
+    const flatWhitePaperScreenshot = {
+      ...base,
+      kind: 'screenshot' as const,
+      policy: 'dim' as const,
+      features: {
+        ...base.features,
+        borderLightRatio: 0.85,
+        nearWhiteRatio: 0.7,
+        foregroundBucketCount: 4,
+        foregroundLuminanceLevels: 3,
+      },
+    };
+    expect(allowedAssetActions(flatWhitePaperScreenshot)).toEqual(['keep', 'dim', 'diagram']);
+    expect(allowedAssetActions({
+      ...flatWhitePaperScreenshot,
+      features: {...flatWhitePaperScreenshot.features, foregroundBucketCount: 24, foregroundLuminanceLevels: 8},
+    })).toEqual(['keep', 'dim']);
+    expect(allowedAssetActions({
+      ...flatWhitePaperScreenshot,
+      features: {...flatWhitePaperScreenshot.features, borderLightRatio: 0.2, nearWhiteRatio: 0.2},
+    })).toEqual(['keep', 'dim']);
+  });
+
   it.each([0.57, NaN, Infinity])('does not call a model below the existing eligibility gate (%s)', async confidence => {
     const input = observation(); input.classification.confidence = confidence;
     const provider = {decide: vi.fn()};

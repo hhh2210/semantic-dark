@@ -2,6 +2,7 @@ import {mapColor} from '../color/index';
 import {transformInlineSvg, type SvgColorRequest, type SvgTransformSession} from '../svg/index';
 import type {ThemeConfig} from '../types';
 import {withDocumentOverridesHidden, withPrepaintLifted} from './dom-style-contract';
+import {classifyPreservedDarkSurface} from './dark-island';
 import {authoredBackgroundColor} from './dom-style-mapper';
 
 function isTransparent(color: string): boolean {
@@ -18,6 +19,23 @@ function sourceBackground(svg: SVGSVGElement): string {
     current = current.parentElement;
   }
   return '#ffffff';
+}
+
+/**
+ * The DOM mapper keeps an authored dark component dark. Inline SVG paints
+ * inside it were authored for that surface, so mapping them against the page
+ * canvas would wash light icons out to mid-gray on an unchanged dark backdrop.
+ */
+function insideAuthoredDarkIsland(svg: SVGSVGElement, canvasBackground: string): boolean {
+  for (let current = svg.parentElement; current; current = current.parentElement) {
+    const color = authoredBackgroundColor(current);
+    if (isTransparent(color)) continue;
+    if (current === document.body || current === document.documentElement) return false;
+    return classifyPreservedDarkSurface(
+      current, color, getComputedStyle(current).color, '#ffffff', canvasBackground,
+    )?.kind === 'dark-island';
+  }
+  return false;
 }
 
 function roleFor(request: SvgColorRequest):
@@ -95,6 +113,7 @@ export class SvgThemeEngine {
 
   private apply(svg: SVGSVGElement): void {
     if (this.sessions.has(svg) || svg.closest('[data-semantic-dark-ui]')) return;
+    if (insideAuthoredDarkIsland(svg, this.config.background)) return;
     const source = sourceBackground(svg);
     const session = transformInlineSvg(svg, {
       darkBackground: this.config.background,

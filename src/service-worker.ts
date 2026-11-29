@@ -1,3 +1,4 @@
+import {relayImageFetch, type FetchImageMessage} from './image-fetch-relay';
 import {relayAssetDecision, type AssetDecisionMessage} from './local-model-relay';
 import {
   configStorageKey as keyFor,
@@ -18,9 +19,13 @@ chrome.storage.onChanged.addListener((_changes, area) => {
   if (area === 'local') void syncPrepaint();
 });
 
-chrome.runtime.onMessage.addListener((message: RuntimeMessage | AssetDecisionMessage, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message: RuntimeMessage | AssetDecisionMessage | FetchImageMessage, _sender, sendResponse) => {
   if (message.type === 'semantic-dark:asset-decision') {
     void relayAssetDecision(message, _sender).then(sendResponse).catch(() => sendResponse(null));
+    return true;
+  }
+  if (message.type === 'semantic-dark:fetch-image') {
+    void relayImageFetch(message, _sender).then(sendResponse).catch(() => sendResponse(null));
     return true;
   }
   if (message.type === 'semantic-dark:get-config') {

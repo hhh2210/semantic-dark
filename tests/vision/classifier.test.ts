@@ -1,5 +1,6 @@
 import {describe, expect, it} from 'vitest';
 
+import {allowedAssetActions} from '../../src/vision/action-policy';
 import {classifyVisualResource} from '../../src/vision';
 import type {RGBAImage, VisualResourcePolicy} from '../../src/vision';
 
@@ -81,6 +82,105 @@ describe('classifyVisualResource', () => {
         expect(result.kind).toBe('diagram');
         expect(result.policy).toBe('diagram');
         expect(result.features.lightPixelRatio).toBeGreaterThan(0.5);
+    });
+
+    it('recognizes a monochrome white-paper schematic diagram at runtime 128x80 size as well as 256x160', () => {
+        const makeSchematic = (width: number, height: number) => createImage(width, height, (x, y) => {
+            const nx = x / width;
+            const ny = y / height;
+            const box1 = (nx >= 0.11 && nx <= 0.42 && (Math.abs(ny - 0.25) < 0.025 || Math.abs(ny - 0.63) < 0.025)) ||
+                (ny >= 0.25 && ny <= 0.63 && (Math.abs(nx - 0.11) < 0.015 || Math.abs(nx - 0.42) < 0.015));
+            const box2 = (nx >= 0.58 && nx <= 0.89 && (Math.abs(ny - 0.25) < 0.025 || Math.abs(ny - 0.63) < 0.025)) ||
+                (ny >= 0.25 && ny <= 0.63 && (Math.abs(nx - 0.58) < 0.015 || Math.abs(nx - 0.89) < 0.015));
+            const arrow = Math.abs(ny - 0.44) < 0.025 && nx > 0.42 && nx < 0.58;
+            const innerLines = (Math.abs(ny - 0.37) < 0.02 || Math.abs(ny - 0.51) < 0.02) &&
+                ((nx > 0.15 && nx < 0.38) || (nx > 0.62 && nx < 0.85));
+            if (box1 || box2 || arrow || innerLines) return [24, 28, 34, 255];
+            return [253, 253, 253, 255];
+        });
+
+        for (const [w, h] of [[256, 160], [128, 80]] as const) {
+            const result = classifyVisualResource(makeSchematic(w, h));
+            expect(result.kind).toBe('diagram');
+            expect(result.policy).toBe('diagram');
+            expect(result.features.borderLightRatio).toBeGreaterThan(0.9);
+            expect(result.features.nearWhiteRatio).toBeGreaterThan(0.7);
+            expect(result.signals).toContain('light-border');
+        }
+    });
+
+    it('does not classify textured dark products or light UI screenshots on white backdrops as diagrams at runtime size', () => {
+        const rand = pseudoRandom(1337);
+        // 1. Dark textured ring-shaped product on white, 128x96
+        const darkRing = createImage(128, 96, (x, y) => {
+            const dist = Math.hypot(x - 64, y - 48);
+            if (dist >= 16 && dist <= 34) {
+                const shade = Math.round(28 + 38 * ((x - 30) / 68) + (rand() - 0.5) * 32);
+                const v = Math.max(8, Math.min(130, shade));
+                return [v, Math.max(8, v - 4), Math.min(140, v + 6), 255];
+            }
+            return [255, 255, 255, 255];
+        });
+        const ringResult = classifyVisualResource(darkRing);
+        expect(ringResult.kind).not.toBe('diagram');
+        expect(ringResult.policy).not.toBe('diagram');
+
+        // 2. Light UI screenshot (white, gray row lines, dark text bars, one blue button), 128x80
+        const lightUi = createImage(128, 80, (x, y) => {
+            if (y >= 58 && y <= 70 && x >= 84 && x <= 116) return [26, 115, 232, 255];
+            if (y === 18 || y === 34 || y === 50) return [218, 222, 228, 255];
+            if ((y >= 10 && y <= 13 && x >= 10 && x <= 78) ||
+                (y >= 24 && y <= 27 && x >= 10 && x <= 96) ||
+                (y >= 40 && y <= 43 && x >= 10 && x <= 68)) {
+                return [42, 48, 56, 255];
+            }
+            return [255, 255, 255, 255];
+        });
+        const uiResult = classifyVisualResource(lightUi);
+        expect(uiResult.kind).not.toBe('diagram');
+        expect(uiResult.policy).not.toBe('diagram');
+
+        // 3. Shaded red product on white, 128x128
+        const shadedRed = createImage(128, 128, (x, y) => {
+            const dx = (x - 64) / 36;
+            const dy = (y - 64) / 36;
+            const r2 = dx * dx + dy * dy;
+            if (r2 <= 1) {
+                const nz = Math.sqrt(1 - r2);
+                const light = Math.max(0.15, Math.min(1, 0.25 + 0.75 * Math.max(0, -0.4 * dx - 0.5 * dy + 0.76 * nz)));
+                return [
+                    Math.round(215 * light),
+                    Math.round(45 * light + 30 * Math.pow(light, 4)),
+                    Math.round(40 * light + 30 * Math.pow(light, 4)),
+                    255,
+                ];
+            }
+            return [255, 255, 255, 255];
+        });
+        const redResult = classifyVisualResource(shadedRed);
+        expect(redResult.policy).not.toBe('diagram');
+        expect(allowedAssetActions(redResult)).not.toContain('diagram');
+
+        // 4. Portrait-like shaded head/shoulders on white studio backdrop, 96x128
+        const portrait = createImage(96, 128, (x, y) => {
+            const head = ((x - 48) / 18) ** 2 + ((y - 44) / 22) ** 2;
+            const shoulders = ((x - 48) / 34) ** 2 + ((y - 108) / 30) ** 2;
+            if (head <= 1) {
+                const nz = Math.sqrt(1 - head);
+                const shade = 0.45 + 0.55 * nz;
+                const isHair = y < 34;
+                if (isHair) return [Math.round(52 * shade), Math.round(38 * shade), Math.round(30 * shade), 255];
+                return [Math.round(224 * shade), Math.round(176 * shade), Math.round(145 * shade), 255];
+            }
+            if (shoulders <= 1 && y >= 72) {
+                const shade = 0.35 + 0.5 * (1 - Math.abs(x - 48) / 34);
+                return [Math.round(44 * shade), Math.round(62 * shade), Math.round(92 * shade), 255];
+            }
+            return [254, 254, 254, 255];
+        });
+        const portraitResult = classifyVisualResource(portrait);
+        expect(portraitResult.policy).not.toBe('diagram');
+        expect(allowedAssetActions(portraitResult)).not.toContain('diagram');
     });
 
     it('recognizes an opaque UI screenshot separately from a chart', () => {

@@ -17,6 +17,9 @@ export interface RGBAImage {
 export interface VisionFeatureOptions {
     /** Maximum number of pixels sampled on a deterministic uniform grid. */
     maxSamples?: number;
+    /** Optional unscaled source dimensions when `image` is a downsampled canvas copy. */
+    sourceWidth?: number;
+    sourceHeight?: number;
     /** Alpha values at or below this value are considered transparent. */
     alphaThreshold?: number;
     /** Relative-luminance delta counted as an edge. */
@@ -58,6 +61,15 @@ export interface VisionFeatures {
 
     /** Share of neighboring sample pairs separated by alpha or luminance. */
     edgeDensity: number;
+
+    /** Share of opaque border samples that are near-white paper-like pixels. */
+    borderLightRatio: number;
+    /** Share of opaque samples that are near-white (high luminance, low saturation). */
+    nearWhiteRatio: number;
+    /** Distinct quantized color buckets among opaque non-near-white pixels. */
+    foregroundBucketCount: number;
+    /** Distinct 16-bin luminance levels with >=1% share among opaque non-near-white pixels. */
+    foregroundLuminanceLevels: number;
 }
 
 export type ClassificationScores = Record<VisualResourceKind, number>;

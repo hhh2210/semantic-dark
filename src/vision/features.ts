@@ -10,6 +10,8 @@ const DEFAULT_SATURATED_THRESHOLD = 0.5;
 
 interface ResolvedOptions {
     maxSamples: number;
+    sourceWidth: number | undefined;
+    sourceHeight: number | undefined;
     alphaThreshold: number;
     edgeThreshold: number;
     colorBits: number;
@@ -33,6 +35,8 @@ function assertRatio(name: string, value: number): void {
 function resolveOptions(options: VisionFeatureOptions): ResolvedOptions {
     const resolved: ResolvedOptions = {
         maxSamples: options.maxSamples ?? DEFAULT_MAX_SAMPLES,
+        sourceWidth: options.sourceWidth,
+        sourceHeight: options.sourceHeight,
         alphaThreshold: options.alphaThreshold ?? DEFAULT_ALPHA_THRESHOLD,
         edgeThreshold: options.edgeThreshold ?? DEFAULT_EDGE_THRESHOLD,
         colorBits: options.colorBits ?? DEFAULT_COLOR_BITS,
@@ -42,6 +46,8 @@ function resolveOptions(options: VisionFeatureOptions): ResolvedOptions {
     };
 
     assertInteger('maxSamples', resolved.maxSamples, 1);
+    if (resolved.sourceWidth !== undefined) assertInteger('sourceWidth', resolved.sourceWidth, 1);
+    if (resolved.sourceHeight !== undefined) assertInteger('sourceHeight', resolved.sourceHeight, 1);
     assertInteger('alphaThreshold', resolved.alphaThreshold, 0, 255);
     assertInteger('colorBits', resolved.colorBits, 1, 8);
     assertRatio('edgeThreshold', resolved.edgeThreshold);
@@ -123,6 +129,8 @@ export function extractVisionFeatures(
     const luminances = new Float64Array(sampleCount);
     const alphas = new Float64Array(sampleCount);
     const histogram = new Map<number, number>();
+    const foregroundHistogram = new Map<number, number>();
+    const foregroundLumaBins = new Uint32Array(16);
     const quantizeShift = 8 - resolved.colorBits;
     const maximumBuckets = 2 ** (resolved.colorBits * 3);
 
@@ -130,12 +138,16 @@ export function extractVisionFeatures(
     let transparentCount = 0;
     let translucentCount = 0;
     let opaqueCount = 0;
+    let foregroundCount = 0;
     let luminanceSum = 0;
     let luminanceSquaredSum = 0;
     let minLuminance = 1;
     let maxLuminance = 0;
     let darkCount = 0;
     let lightCount = 0;
+    let nearWhiteCount = 0;
+    let borderOpaqueCount = 0;
+    let borderLightCount = 0;
     let saturationSum = 0;
     let saturationSquaredSum = 0;
     let saturatedCount = 0;
@@ -178,6 +190,16 @@ export function extractVisionFeatures(
             if (luminance >= resolved.lightLuminanceThreshold) {
                 lightCount++;
             }
+            const isNearWhite = luminance >= 0.85 && saturation <= 0.12;
+            if (isNearWhite) {
+                nearWhiteCount++;
+            }
+            if (gridX === 0 || gridY === 0 || gridX === gridWidth - 1 || gridY === gridHeight - 1) {
+                borderOpaqueCount++;
+                if (luminance >= resolved.lightLuminanceThreshold && saturation <= 0.18) {
+                    borderLightCount++;
+                }
+            }
             if (saturation >= resolved.saturatedThreshold) {
                 saturatedCount++;
             }
@@ -186,6 +208,12 @@ export function extractVisionFeatures(
                 ((green >> quantizeShift) << resolved.colorBits) |
                 (blue >> quantizeShift);
             histogram.set(bucket, (histogram.get(bucket) ?? 0) + 1);
+            if (!isNearWhite) {
+                foregroundCount++;
+                foregroundHistogram.set(bucket, (foregroundHistogram.get(bucket) ?? 0) + 1);
+                const lumaBin = Math.min(15, Math.floor(luminance * 16));
+                foregroundLumaBins[lumaBin] = (foregroundLumaBins[lumaBin] ?? 0) + 1;
+            }
         }
     }
 
@@ -228,10 +256,22 @@ export function extractVisionFeatures(
         ? 0
         : Math.max(0, saturationSquaredSum / opaqueCount - meanSaturation ** 2);
 
+    let foregroundLuminanceLevels = 0;
+    if (foregroundCount > 0) {
+        const minBinCount = Math.max(1, Math.ceil(foregroundCount * 0.01));
+        for (let bin = 0; bin < foregroundLumaBins.length; bin++) {
+            if ((foregroundLumaBins[bin] ?? 0) >= minBinCount) {
+                foregroundLuminanceLevels++;
+            }
+        }
+    }
+
+    const effectiveWidth = resolved.sourceWidth ?? image.width;
+    const effectiveHeight = resolved.sourceHeight ?? image.height;
     return {
         width: image.width,
         height: image.height,
-        pixelCount: image.width * image.height,
+        pixelCount: effectiveWidth * effectiveHeight,
         sampledPixelCount: sampleCount,
         opaqueSampleCount: opaqueCount,
         alphaRatio: alphaSum / sampleCount,
@@ -250,5 +290,9 @@ export function extractVisionFeatures(
         colorBucketRatio: opaqueCount === 0 ? 0 : histogram.size / Math.min(opaqueCount, maximumBuckets),
         colorEntropy: normalizedEntropy(histogram, opaqueCount, maximumBuckets),
         edgeDensity: edgePairCount === 0 ? 0 : edgeCount / edgePairCount,
+        borderLightRatio: borderOpaqueCount === 0 ? 0 : borderLightCount / borderOpaqueCount,
+        nearWhiteRatio: opaqueCount === 0 ? 0 : nearWhiteCount / opaqueCount,
+        foregroundBucketCount: foregroundHistogram.size,
+        foregroundLuminanceLevels,
     };
 }

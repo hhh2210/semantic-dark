@@ -8,11 +8,19 @@ export interface AssetObservation {
   schema: 'semantic-dark.asset-decision.v1';
   source: string;
   pixels: RGBAImage;
+  naturalWidth?: number;
+  naturalHeight?: number;
   classification: VisualResourceClassification;
   canvasBackground: string;
   elementBackground: string;
   parentBackground: string;
   simpleBackdrop?: boolean;
+  /**
+   * How a `diagram` action would be rendered. Relayed cross-origin images can
+   * only use the uniform CSS filter, which a palette-recolor preview does not
+   * represent.
+   */
+  diagramRendering?: 'raster' | 'css-filter';
 }
 
 export interface AssetDecision {
@@ -33,6 +41,16 @@ export function allowedAssetActions(value: VisualResourceClassification): readon
   if (!Number.isFinite(value.confidence) || !Number.isFinite(value.features.transparentRatio) || value.confidence < 0.58 || value.kind === 'unknown') return ['keep'];
   const backing: AssetAction[] = value.features.transparentRatio > 0.01 ? ['backplate'] : [];
   if (value.kind === 'diagram') return ['keep', 'dim', 'diagram', ...backing];
+  // Only allow System 1 to promote flat-palette white-paper screenshots to
+  // `diagram`; shaded products and studio portraits on white have high
+  // foreground bucket/luminance diversity and stay restricted to keep/dim.
+  if (value.kind === 'screenshot' &&
+      value.features.borderLightRatio >= 0.6 &&
+      value.features.nearWhiteRatio >= 0.45 &&
+      value.features.foregroundBucketCount <= 10 &&
+      value.features.foregroundLuminanceLevels <= 4) {
+    return ['keep', 'dim', 'diagram', ...backing];
+  }
   if (value.kind === 'icon' && value.policy === 'recolor') return ['keep', 'dim', 'monochrome', ...backing];
   return ['keep', 'dim', ...(value.kind === 'icon' ? backing : [])];
 }

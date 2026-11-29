@@ -202,6 +202,148 @@ describe('ImageThemeEngine action execution', () => {
       expect(image.hasAttribute('data-semantic-dark-image-filter')).toBe(false);
     } finally { engine.stop(); }
   });
+  it('applies diagram-filter to a cross-origin relayed diagram only when in-memory recolorRasterDiagram succeeds', async () => {
+    document.documentElement.setAttribute('data-semantic-dark-active', '');
+    vi.mocked(transformDiagramImage).mockClear();
+    const fakeBitmap = {close: vi.fn()} as unknown as ImageBitmap;
+    const sendMessage = vi.fn(async () => ({
+      mimeType: 'image/png',
+      base64: Buffer.from([137, 80, 78, 71]).toString('base64'),
+    }));
+    vi.stubGlobal('chrome', {
+      runtime: {
+        getURL: (path: string) => `chrome-extension://fixture/${path}`,
+        sendMessage,
+      },
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => fakeBitmap));
+
+    const image = document.createElement('img');
+    image.src = 'https://cdn.example/figure.png';
+    document.body.append(image);
+    Object.defineProperties(image, {
+      complete: {value: true}, naturalWidth: {value: 640}, naturalHeight: {value: 360},
+    });
+
+    // White-background diagram pixels pass recolorRasterDiagram's dominant-background gate.
+    const width = 64;
+    const height = 36;
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const dark = x > 14 && x < 50 && (y === 10 || y === 24);
+        data.set(dark ? [24, 28, 34, 255] : [252, 252, 250, 255], (y * width + x) * 4);
+      }
+    }
+    const pixels = {width, height, data};
+    const observation: AssetObservation = {
+      schema: 'semantic-dark.asset-decision.v1', source: image.src, pixels,
+      naturalWidth: 640, naturalHeight: 360,
+      classification: {...classifyVisualResource(pixels), kind: 'diagram', policy: 'diagram', confidence: 0.9},
+      canvasBackground: DEFAULT_THEME.background,
+      elementBackground: getComputedStyle(image).backgroundColor,
+      parentBackground: getComputedStyle(document.body).backgroundColor,
+    };
+    const engine = new ImageThemeEngine(DEFAULT_THEME);
+    const observeSpy = vi.spyOn(
+      engine as unknown as {observe(img: HTMLImageElement, decoded?: CanvasImageSource): AssetObservation},
+      'observe',
+    ).mockImplementation((_img, decoded) => {
+      if (!decoded) {
+        const error = new Error('The canvas has been tainted by cross-origin data.');
+        error.name = 'SecurityError';
+        throw error;
+      }
+      return observation;
+    });
+
+    try {
+      engine.start();
+      await vi.waitFor(() => expect(image.getAttribute('data-semantic-dark-image-filter')).toBe('diagram-filter'));
+      expect(sendMessage).toHaveBeenCalledWith({
+        type: 'semantic-dark:fetch-image',
+        url: 'https://cdn.example/figure.png',
+      });
+      expect(image.getAttribute('data-semantic-dark-raster-status')).toBe('css-fallback:cross-origin');
+      expect(image.getAttribute('src')).toBe('https://cdn.example/figure.png');
+      expect(transformDiagramImage).not.toHaveBeenCalled();
+      expect(observeSpy).toHaveBeenCalledTimes(2);
+      expect(observeSpy.mock.calls[1]?.[1]).toBe(fakeBitmap);
+      expect((fakeBitmap as unknown as {close: ReturnType<typeof vi.fn>}).close).toHaveBeenCalledOnce();
+    } finally {
+      engine.stop();
+    }
+    expect(image.hasAttribute('data-semantic-dark-image-filter')).toBe(false);
+    expect(image.hasAttribute('data-semantic-dark-raster-status')).toBe(false);
+  });
+
+  it.each([
+    ['keep', 'diagram', null],
+    ['dim', 'dim', 'dim'],
+  ] as const)('falls back to %s without diagram-filter when in-memory recolorRasterDiagram abstains on relayed pixels (policy=%s)', async (expectedAction, policy, expectedFilter) => {
+    document.documentElement.setAttribute('data-semantic-dark-active', '');
+    vi.mocked(transformDiagramImage).mockClear();
+    const fakeBitmap = {close: vi.fn()} as unknown as ImageBitmap;
+    vi.stubGlobal('chrome', {
+      runtime: {
+        getURL: (path: string) => `chrome-extension://fixture/${path}`,
+        sendMessage: vi.fn(async () => ({
+          mimeType: 'image/png',
+          base64: Buffer.from([137, 80, 78, 71]).toString('base64'),
+        })),
+      },
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => fakeBitmap));
+
+    const image = document.createElement('img');
+    image.src = 'https://cdn.example/complex-photo.png';
+    document.body.append(image);
+    Object.defineProperties(image, {
+      complete: {value: true}, naturalWidth: {value: 640}, naturalHeight: {value: 360},
+    });
+
+    // Multi-hue gradient with no dominant background causes recolorRasterDiagram to abstain.
+    const width = 48;
+    const height = 48;
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        data.set([(x * 5) % 256, (y * 5) % 256, ((x + y) * 3) % 256, 255], (y * width + x) * 4);
+      }
+    }
+    const pixels = {width, height, data};
+    const observation: AssetObservation = {
+      schema: 'semantic-dark.asset-decision.v1', source: image.src, pixels,
+      naturalWidth: 640, naturalHeight: 360,
+      classification: {...classifyVisualResource(pixels), kind: 'diagram', policy, confidence: 0.9},
+      canvasBackground: DEFAULT_THEME.background,
+      elementBackground: getComputedStyle(image).backgroundColor,
+      parentBackground: getComputedStyle(document.body).backgroundColor,
+    };
+    const engine = new ImageThemeEngine(DEFAULT_THEME);
+    vi.spyOn(
+      engine as unknown as {observe(img: HTMLImageElement, decoded?: CanvasImageSource): AssetObservation},
+      'observe',
+    ).mockImplementation((_img, decoded) => {
+      if (!decoded) {
+        const error = new Error('Tainted canvas');
+        error.name = 'SecurityError';
+        throw error;
+      }
+      return observation;
+    });
+
+    try {
+      engine.start();
+      await vi.waitFor(() => expect(image.getAttribute('data-semantic-dark-image-action')).toBe(`fallback:${expectedAction}`));
+      expect(image.getAttribute('data-semantic-dark-image-filter')).toBe(expectedFilter);
+      expect(image.getAttribute('data-semantic-dark-raster-status')).toMatch(/^abstained:/);
+      expect(image.getAttribute('src')).toBe('https://cdn.example/complex-photo.png');
+      expect(transformDiagramImage).not.toHaveBeenCalled();
+    } finally {
+      engine.stop();
+    }
+  });
 });
 
 

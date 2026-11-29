@@ -68,9 +68,11 @@ relationships, raster diagrams, and ordinary images take separate paths.
   locally. Stop, palette change, and popup disable restore the original
   DOM/SVG/image state and revoke generated Blob URLs.
 
-By default, processing stays inside the browser. Experimental local logo repair
-sends only bounded pixels and background colors to the loopback companion, never
-a cloud endpoint. See [PRIVACY.md](PRIVACY.md) for the data boundary.
+By default, processing stays inside the browser. To classify an image the page
+cannot read (served without CORS headers), the service worker re-requests that
+image URL without cookies or a referrer and uses the pixels in memory only.
+Experimental local logo repair sends only bounded pixels, background colors and
+numeric hints to the loopback companion, never a cloud endpoint. See [PRIVACY.md](PRIVACY.md) for the data boundary.
 
 ## Load it in Chrome
 
@@ -126,8 +128,11 @@ when that backing meets the threshold, without any model call. A model-selected
 backing that would hide bright logo strokes is rejected.
 
 The popup's **Local logo repair (experimental)** switch is per host and off by
-default. It enables a real local companion only for transparent colored logos;
-other images keep their normal processing. The companion uses already-installed,
+default. It enables a real local companion for transparent colored logos and
+for large bright raster figures (white-paper diagrams and screenshots); other
+images keep their normal processing. The outer policy still decides which
+actions the companion may choose, and confident photos never get a diagram
+recolor. The companion uses already-installed,
 validated OneJev weights, keeps at most 32 input-hash decisions in memory, and
 has an explicit call cap. No weights are bundled or downloaded automatically.
 Unavailable, busy or slow companions preserve the image. Turning the switch off
@@ -168,9 +173,16 @@ testbed and the evidence required before any device model can affect rendering.
 - Cross-origin stylesheet fetching and recursive `@import` rewriting are not
   implemented.
 - Pseudo-elements other than `::before`/`::after`, closed/UA shadow roots,
-  external SVG internals, bitmap CSS background images, cross-origin tainted
-  pixels, canvas, WebGL, and video are not semantically rewritten. Computed CSS
-  gradients are supported.
+  external SVG internals, bitmap CSS background images, canvas, WebGL, and
+  video are not semantically rewritten. Computed CSS gradients are supported.
+- Cross-origin images without CORS headers are classified from a bounded
+  service-worker fetch (2 MiB, no credentials, public hosts only, each redirect hop
+  re-checked). Their pixels are never written back to the page, so
+  diagrams among them get a CSS filter instead of the palette-aware raster
+  recolor. Images the relay cannot fetch are left unchanged.
+- An authored dark component inside a light page (dark navbar, code block,
+  footer, large modal scrim) is kept dark when it carries readable light text;
+  the detection is heuristic and samples a bounded number of descendants.
 - Interaction refresh is deliberately bounded to the composed event path and
   small direct-child sets. Deep descendant or broad sibling selectors driven
   only by `:hover`/`:focus` can still require a later CSS-selector-aware pass.

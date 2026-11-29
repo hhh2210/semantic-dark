@@ -1,7 +1,8 @@
-import {mapColor, mapCssGradient, parseCssColor, formatRgba8CssColor} from '../color/index';
+import {mapColor, mapCssGradient, parseCssColor, formatRgba8CssColor, relativeLuminance} from '../color/index';
 import {darkenGradientForText, type GradientMapResult} from '../color/gradient';
 import {textColorForBackdrops} from '../color/text-contrast';
 import type {ThemeConfig} from '../types';
+import {classifyPreservedDarkSurface} from './dark-island';
 import {ACTIVE_ATTRIBUTE, DOM_ATTRIBUTE as ATTR, DOM_VARIABLE as VAR} from './dom-style-contract';
 
 type PseudoKind = 'before' | 'after';
@@ -26,6 +27,7 @@ const SIDES = ['top', 'right', 'bottom', 'left'] as const;
 // read the authored value; it can be stale until the element is remapped.
 const mappedBackdrops = new WeakMap<Element, readonly string[]>();
 const authoredBackgrounds = new WeakMap<Element, string>();
+const preservedDarkSurfaces = new WeakSet<Element>();
 
 export function authoredBackgroundColor(element: Element): string {
   const recorded = authoredBackgrounds.get(element);
@@ -101,6 +103,14 @@ function mappedBackground(element: HTMLElement | null, fallback: string): string
   return fallback;
 }
 
+function authoredParentBackdrop(element: HTMLElement | null): string {
+  for (let current = element; current; current = current.parentElement) {
+    const color = authoredBackgroundColor(current);
+    if (!isTransparent(color)) return color;
+  }
+  return 'rgb(255 255 255)';
+}
+
 function inheritedBackdrops(element: HTMLElement | null, fallback: string): readonly string[] {
   for (let current = element; current; current = current.parentElement) {
     const known = mappedBackdrops.get(current);
@@ -112,6 +122,15 @@ function inheritedBackdrops(element: HTMLElement | null, fallback: string): read
 function hasMappedTextAncestor(element: HTMLElement): boolean {
   for (let parent = element.parentElement; parent; parent = parent.parentElement) {
     if (parent.hasAttribute(ATTR.color)) return true;
+  }
+  return false;
+}
+
+function insidePreservedDarkSurface(element: HTMLElement | null): boolean {
+  for (let current = element; current; current = current.parentElement) {
+    if (preservedDarkSurfaces.has(current)) return true;
+    // Stop at the nearest opaque mapped surface; it replaces the inherited dark island.
+    if (current.hasAttribute(ATTR.background)) return false;
   }
   return false;
 }
@@ -142,12 +161,16 @@ function mapBorder(
   attribute: string,
   variables: Record<BorderSide, string>,
   background: string,
+  preserveDarkContext = false,
 ): boolean {
   if (!hasVisibleBorder(style)) return false;
   for (const side of SIDES) {
-    element.style.setProperty(variables[side], mapColor(style.border[side].color, {
-      role: 'border', background, minContrast: 3, preserveHue: true,
-    }));
+    const raw = style.border[side].color;
+    const parsed = preserveDarkContext ? parseCssColor(raw) : null;
+    const mapped = parsed && relativeLuminance(parsed) <= 0.35
+      ? formatRgba8CssColor(parsed)
+      : mapColor(raw, {role: 'border', background, minContrast: 3, preserveHue: true});
+    element.style.setProperty(variables[side], mapped);
   }
   element.setAttribute(attribute, '');
   return true;
@@ -170,16 +193,18 @@ function mapPseudo(
   config: ThemeConfig,
   hostColor: string,
   hostColorIsMapped: boolean,
+  hostPreservedDark: boolean,
 ): boolean {
   if (!pseudoExists(style)) return false;
   const prefix = kind === 'before' ? 'before' : 'after';
-  const background = isTransparent(style.backgroundColor)
+  const transparentBg = isTransparent(style.backgroundColor);
+  const background = transparentBg
     ? mappedBackground(element, config.background)
     : mapColor(style.backgroundColor, {role: 'surface', background: config.background});
   let gradient = mapCssGradient(style.backgroundImage, background);
   let touched = false;
 
-  if (!isTransparent(style.backgroundColor)) {
+  if (!transparentBg) {
     element.style.setProperty(VAR[`${prefix}Background`], background);
     element.setAttribute(ATTR[`${prefix}Background`], '');
     touched = true;
@@ -192,11 +217,12 @@ function mapPseudo(
 
   const inheritsMappedHostColor = hostColorIsMapped && style.color === hostColor &&
     getComputedStyle(element, `::${kind}`).color === getComputedStyle(element).color;
+  const preservePseudoText = inheritsMappedHostColor || (transparentBg && hostPreservedDark);
   if (pseudoHasText(style.content) && !isTransparent(style.color)) {
     const foreground = inheritsMappedHostColor ? getComputedStyle(element).color : style.color;
-    const backdrops = gradient?.readabilityBackgrounds ?? (isTransparent(style.backgroundColor)
+    const backdrops = gradient?.readabilityBackgrounds ?? (transparentBg
       ? inheritedBackdrops(element, background) : [background]);
-    const readable = readableText(foreground, inheritsMappedHostColor, backdrops, gradient, config);
+    const readable = readableText(foreground, preservePseudoText, backdrops, gradient, config);
     if (!inheritsMappedHostColor || readable.color !== normalizedColor(foreground)) {
       element.style.setProperty(VAR[`${prefix}Color`], readable.color);
       element.setAttribute(ATTR[`${prefix}Color`], '');
@@ -218,6 +244,7 @@ function mapPseudo(
     ATTR[`${prefix}Border`],
     borderVariables,
     readabilityBackground,
+    transparentBg && hostPreservedDark,
   ) || touched;
 }
 
@@ -227,15 +254,33 @@ export function mapElementStyles(element: HTMLElement, config: ThemeConfig): boo
   const before = pseudoSnapshot(element, '::before');
   const after = pseudoSnapshot(element, '::after');
   const canvasElement = element === document.documentElement || element === document.body;
-  const background = isTransparent(style.backgroundColor)
-    ? mappedBackground(element.parentElement, config.background)
+  const transparentBg = isTransparent(style.backgroundColor);
+  const parentBg = mappedBackground(element.parentElement, config.background);
+  const preservedDark = !canvasElement && !transparentBg
+    ? classifyPreservedDarkSurface(
+        element,
+        style.backgroundColor,
+        style.color,
+        authoredParentBackdrop(element.parentElement),
+        parentBg,
+      )
+    : null;
+  if (preservedDark) preservedDarkSurfaces.add(element);
+  else preservedDarkSurfaces.delete(element);
+
+  const inPreservedDark = preservedDark !== null ||
+    (transparentBg && insidePreservedDarkSurface(element.parentElement));
+  const background = transparentBg
+    ? parentBg
     : canvasElement
       ? config.background
-      : mapColor(style.backgroundColor, {role: 'surface', background: config.background});
+      : preservedDark
+        ? normalizedColor(style.backgroundColor)
+        : mapColor(style.backgroundColor, {role: 'surface', background: config.background});
   let gradient = mapCssGradient(style.backgroundImage, background);
   let touched = false;
 
-  if (!isTransparent(style.backgroundColor)) {
+  if (!transparentBg) {
     element.style.setProperty(VAR.background, background);
     element.setAttribute(ATTR.background, '');
     authoredBackgrounds.set(element, style.backgroundColor);
@@ -251,10 +296,19 @@ export function mapElementStyles(element: HTMLElement, config: ThemeConfig): boo
     ? getComputedStyle(element.parentElement).color : null;
   const inheritsMappedColor = parentColor != null && parentColor === style.color;
   let mapsOwnColor = false;
-  let backdrops = gradient?.readabilityBackgrounds ?? (isTransparent(style.backgroundColor)
-    ? inheritedBackdrops(element.parentElement, background) : [background]);
+  const effectiveSurfaceBackdrop = preservedDark
+    ? formatRgba8CssColor(preservedDark.effectiveBackdrop)
+    : background;
+  let backdrops = gradient?.readabilityBackgrounds ?? (transparentBg
+    ? inheritedBackdrops(element.parentElement, background) : [effectiveSurfaceBackdrop]);
   if (ownsRenderedText(element) && !isTransparent(style.color)) {
-    const readable = readableText(style.color, inheritsMappedColor, backdrops, gradient, config);
+    const readable = readableText(
+      style.color,
+      inheritsMappedColor || inPreservedDark,
+      backdrops,
+      gradient,
+      config,
+    );
     mapsOwnColor = !inheritsMappedColor || readable.color !== normalizedColor(style.color);
     if (mapsOwnColor) {
       element.style.setProperty(VAR.color, readable.color);
@@ -268,14 +322,14 @@ export function mapElementStyles(element: HTMLElement, config: ThemeConfig): boo
     }
   }
   mappedBackdrops.set(element, backdrops);
-  const readabilityBackground = gradient?.readabilityBackground ?? background;
+  const readabilityBackground = gradient?.readabilityBackground ?? effectiveSurfaceBackdrop;
 
   touched = mapBorder(element, style, ATTR.border, {
     top: VAR.borderTop,
     right: VAR.borderRight,
     bottom: VAR.borderBottom,
     left: VAR.borderLeft,
-  }, readabilityBackground) || touched;
+  }, readabilityBackground, inPreservedDark) || touched;
 
   if (style.textDecorationLine !== 'none' || style.caretColor !== 'auto') {
     element.style.setProperty(VAR.decoration, mapColor(style.textDecorationColor, {
@@ -292,15 +346,16 @@ export function mapElementStyles(element: HTMLElement, config: ThemeConfig): boo
 
   const hostColorIsMapped = mapsOwnColor || inheritsMappedColor;
   const beforeTouched = before != null &&
-    mapPseudo(element, 'before', before, config, style.color, hostColorIsMapped);
+    mapPseudo(element, 'before', before, config, style.color, hostColorIsMapped, inPreservedDark);
   const afterTouched = after != null &&
-    mapPseudo(element, 'after', after, config, style.color, hostColorIsMapped);
+    mapPseudo(element, 'after', after, config, style.color, hostColorIsMapped, inPreservedDark);
   return beforeTouched || afterTouched || touched;
 }
 
 export function restoreElementStyles(element: HTMLElement): void {
   authoredBackgrounds.delete(element);
   mappedBackdrops.delete(element);
+  preservedDarkSurfaces.delete(element);
   for (const attribute of Object.values(ATTR)) element.removeAttribute(attribute);
   for (const variable of Object.values(VAR)) element.style.removeProperty(variable);
 }

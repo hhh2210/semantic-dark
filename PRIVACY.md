@@ -3,6 +3,8 @@
 Semantic Dark processes page appearance locally inside Chrome. The shipped
 extension has no telemetry, analytics, advertising or accounts. Its optional
 local logo-repair mode communicates only with the companion on this computer.
+The only other network activity is re-requesting images that the page already
+loads, as described below.
 
 ## Data the extension reads
 
@@ -13,12 +15,22 @@ script may read:
 - computed styles, theme metadata, and visible surface/text relationships;
 - inline SVG paint properties; and
 - bounded pixel statistics from images that the browser permits the page to
-  read. Cross-origin or otherwise tainted image data is left unchanged.
+  read; and
+- for a cross-origin image served without CORS headers, a copy of that image
+  fetched by the extension service worker.
+
+That fetch goes to the same URL the page already loaded, without cookies,
+credentials or a referrer, on hosts where the extension is enabled. It is
+limited to `image/*` responses of at most 2 MiB, refuses loopback, private,
+link-local and `.local`/`.internal` targets for public pages, and keeps at most
+32 images in service-worker memory. The pixels are used for classification in
+memory and are never written back into the page or stored. The image host sees
+one additional request for an image the page requested anyway.
 
 By default this processing stays in the browser. When local logo repair is
 explicitly enabled for a host, bounded decoded pixels (at most 128 × 128 RGBA),
-background colors and allowed action names are sent through the extension service
-worker to `http://127.0.0.1:18949/decide`. Page URLs, DOM, cookies and credentials
+background colors, allowed action names and five numeric classifier hints are
+sent through the extension service worker to `http://127.0.0.1:18949/decide`. Page URLs, DOM, cookies and credentials
 are not sent. The companion uses local weights and a loopback-only inference
 service; it does not call a cloud model. Missing, busy or slow companions leave
 the image unchanged. Other image classes continue through the default router.
