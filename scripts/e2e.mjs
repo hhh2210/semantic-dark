@@ -3,6 +3,7 @@ import {mkdir, mkdtemp, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {PNG} from 'pngjs';
 
 import {
   readPageState,
@@ -79,6 +80,29 @@ async function main() {
   const popupOfficialPath = path.join(CONFIG.artifactDir, 'popup-official-dark.png');
   const profilePath = await mkdtemp(path.join(tmpdir(), 'semantic-dark-e2e-'));
   const fixture = await createFixtureServer(CONFIG);
+  const crossOriginPng = buildCrossOriginDiagramPng();
+  const crossOriginPhotoPng = buildCrossOriginPhotoPng();
+  const crossOriginFixture = await createFixtureServer({
+    fixtureDir: CONFIG.fixtureDir,
+    routes: new Map([
+      ['/cross-origin-diagram.png', (_request, response) => {
+        response.writeHead(200, {
+          'cache-control': 'no-store',
+          'content-type': 'image/png',
+          'content-length': crossOriginPng.byteLength,
+        });
+        response.end(crossOriginPng);
+      }],
+      ['/cross-origin-photo.png', (_request, response) => {
+        response.writeHead(200, {
+          'cache-control': 'no-store',
+          'content-type': 'image/png',
+          'content-length': crossOriginPhotoPng.byteLength,
+        });
+        response.end(crossOriginPhotoPng);
+      }],
+    ]),
+  });
   let session;
   console.error(`Disposable E2E profile: ${profilePath}`);
   let deadline;
@@ -184,6 +208,15 @@ async function main() {
     await waitForProcessedState(session.page, CONFIG.timeout);
     const reprocessed = await readPageState(session.page);
     const reprocessedMetrics = verifyTransformedState(reprocessed);
+
+    const crossOriginImageUrl = new URL('/cross-origin-diagram.png', crossOriginFixture.url).href;
+    const crossOriginPhotoUrl = new URL('/cross-origin-photo.png', crossOriginFixture.url).href;
+    const crossOriginImage = await verifyCrossOriginImageRelay(
+      session.page,
+      crossOriginImageUrl,
+      crossOriginPhotoUrl,
+      CONFIG.timeout,
+    );
 
     const automaticTransition = await resetCurrentHostAutomatic({
       session,
@@ -365,6 +398,7 @@ async function main() {
       metrics: {initial: initialMetrics, reprocessed: reprocessedMetrics},
       interactionMetrics,
       matrixContrast,
+      crossOriginImage,
       dynamicClickMetrics,
       rasterTimingsMs: {
         initial: {
@@ -405,7 +439,7 @@ async function main() {
     try {
       await session?.close();
     } finally {
-      await fixture.close();
+      await Promise.allSettled([fixture.close(), crossOriginFixture.close()]);
       await rm(profilePath, {recursive: true, force: true});
     }
     console.error(`Removed E2E profile: ${profilePath}`);
@@ -433,6 +467,144 @@ async function animationCurrentTime(page) {
     if (typeof animation?.currentTime !== 'number') throw new Error('Animation probe is not running');
     return animation.currentTime;
   });
+}
+
+function buildCrossOriginDiagramPng() {
+  const width = 320;
+  const height = 180;
+  const png = new PNG({width, height});
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let rgba = [252, 252, 250, 255];
+      if (x % 32 === 0 || y % 32 === 0) rgba = [55, 60, 68, 255];
+      else if (y > 60 && y < 155 && x > 42 && x < 92) rgba = [30, 105, 180, 255];
+      else if (y > 90 && y < 155 && x > 122 && x < 172) rgba = [175, 95, 35, 255];
+      else if (y > 42 && y < 155 && x > 202 && x < 252) rgba = [65, 145, 85, 255];
+      png.data.set(rgba, (y * width + x) * 4);
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+function buildCrossOriginPhotoPng() {
+  const width = 240;
+  const height = 180;
+  const png = new PNG({width, height});
+  let state = 987654321 >>> 0;
+  const nextRand = () => {
+    state = (1664525 * state + 1013904223) >>> 0;
+    return state / 0x1_0000_0000;
+  };
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const dx = (x - width / 2) / 62;
+      const dy = (y - height / 2) / 62;
+      const r2 = dx * dx + dy * dy;
+      if (r2 <= 1) {
+        const nz = Math.sqrt(1 - r2);
+        const shade = Math.max(0.18, Math.min(1, 0.25 + 0.75 * Math.max(0, -0.4 * dx - 0.45 * dy + 0.78 * nz)));
+        const grain = (nextRand() - 0.5) * 18;
+        const r = Math.max(0, Math.min(255, Math.round(210 * shade + grain)));
+        const g = Math.max(0, Math.min(255, Math.round(58 * shade + 24 * shade ** 4 + grain * 0.5)));
+        const b = Math.max(0, Math.min(255, Math.round(48 * shade + 24 * shade ** 4 + grain * 0.5)));
+        png.data.set([r, g, b, 255], (y * width + x) * 4);
+      } else {
+        png.data.set([254, 254, 254, 255], (y * width + x) * 4);
+      }
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+async function verifyCrossOriginImageRelay(page, diagramUrl, photoUrl, timeout) {
+  const checkTainted = async (id, url, width, height, alt) => page.evaluate(async (spec) => {
+    const img = document.createElement('img');
+    img.id = spec.id;
+    img.width = spec.width;
+    img.height = spec.height;
+    img.alt = spec.alt;
+    img.src = spec.url;
+    document.body.append(img);
+    await img.decode();
+    img.scrollIntoView();
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, 16, 16);
+    try {
+      ctx.getImageData(0, 0, 16, 16);
+      return false;
+    } catch (error) {
+      return error instanceof DOMException && error.name === 'SecurityError';
+    }
+  }, {id, url, width, height, alt});
+
+  const diagramTainted = await checkTainted(
+    'e2e-cross-origin-diagram', diagramUrl, 320, 180, 'Cross-origin diagram without CORS headers',
+  );
+  assert.equal(diagramTainted, true, 'Cross-origin diagram image must taint page canvas reads');
+
+  await page.waitForFunction(() => {
+    const img = document.querySelector('#e2e-cross-origin-diagram');
+    return img?.getAttribute('data-semantic-dark-raster-status') === 'css-fallback:cross-origin';
+  }, undefined, {timeout});
+
+  const diagramState = await page.evaluate(() => {
+    const img = document.querySelector('#e2e-cross-origin-diagram');
+    if (!img) throw new Error('Cross-origin diagram image is missing');
+    const result = {
+      src: img.getAttribute('src'),
+      kind: img.getAttribute('data-semantic-dark-image-kind'),
+      action: img.getAttribute('data-semantic-dark-image-action'),
+      filterAttr: img.getAttribute('data-semantic-dark-image-filter'),
+      rasterStatus: img.getAttribute('data-semantic-dark-raster-status'),
+      computedFilter: getComputedStyle(img).filter,
+    };
+    img.remove();
+    return result;
+  });
+
+  assert.equal(diagramState.src, diagramUrl, 'Relayed cross-origin diagram must never be replaced with a page blob URL');
+  assert.ok(diagramState.kind?.startsWith('diagram:'), `Expected diagram kind, got ${diagramState.kind}`);
+  assert.equal(diagramState.action, 'heuristic:diagram');
+  assert.equal(diagramState.filterAttr, 'diagram-filter');
+  assert.equal(diagramState.rasterStatus, 'css-fallback:cross-origin');
+  assert.ok(diagramState.computedFilter.includes('invert('), `Expected CSS invert fallback, got ${diagramState.computedFilter}`);
+
+  const photoTainted = await checkTainted(
+    'e2e-cross-origin-photo', photoUrl, 240, 180, 'Product on white backdrop without CORS headers',
+  );
+  assert.equal(photoTainted, true, 'Cross-origin photo image must taint page canvas reads');
+
+  await page.waitForFunction(() => {
+    const img = document.querySelector('#e2e-cross-origin-photo');
+    return Boolean(img?.getAttribute('data-semantic-dark-image-action'));
+  }, undefined, {timeout});
+
+  const photoState = await page.evaluate(() => {
+    const img = document.querySelector('#e2e-cross-origin-photo');
+    if (!img) throw new Error('Cross-origin photo image is missing');
+    const result = {
+      src: img.getAttribute('src'),
+      kind: img.getAttribute('data-semantic-dark-image-kind'),
+      action: img.getAttribute('data-semantic-dark-image-action'),
+      filterAttr: img.getAttribute('data-semantic-dark-image-filter'),
+      rasterStatus: img.getAttribute('data-semantic-dark-raster-status'),
+      computedFilter: getComputedStyle(img).filter,
+    };
+    img.remove();
+    return result;
+  });
+
+  assert.equal(photoState.src, photoUrl, 'Relayed cross-origin photo must never be replaced with a page blob URL');
+  assert.notEqual(photoState.filterAttr, 'diagram-filter', `Photo-like PNG must not get diagram-filter: ${JSON.stringify(photoState)}`);
+  assert.ok(!photoState.computedFilter.includes('invert('), `Photo-like PNG must not be inverted: ${photoState.computedFilter}`);
+
+  return {
+    diagram: {taintedFromPage: diagramTainted, ...diagramState},
+    photo: {taintedFromPage: photoTainted, ...photoState},
+  };
 }
 
 main().catch((error) => {

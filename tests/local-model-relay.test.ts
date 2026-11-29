@@ -44,6 +44,32 @@ it('rejects backend actions outside the request allowlist', async () => {
   expect(await relayAssetDecision(message, sender)).toBeNull();
 });
 
+it('relays diagram actions and strips non-numeric fields from hints', async () => {
+  request.mockResolvedValue({ok: true, json: async () => ({action: 'diagram', cached: true})});
+  const diagramMessage: AssetDecisionMessage = {
+    ...message,
+    allowed: ['keep', 'dim', 'diagram'],
+    hints: {
+      kind: 'diagram',
+      lightPixelRatio: 0.8,
+      borderLightRatio: 0.9,
+      nearWhiteRatio: 0.75,
+      transparentRatio: 0,
+      ...({url: 'https://secret.example/leak'} as object),
+    },
+  };
+  expect(await relayAssetDecision(diagramMessage, sender)).toEqual({action: 'diagram', cached: true});
+  const [, options] = request.mock.calls[0]!;
+  expect(options.body).not.toContain('secret.example');
+  expect(JSON.parse(options.body).hints).toEqual({
+    kind: 'diagram',
+    lightPixelRatio: 0.8,
+    borderLightRatio: 0.9,
+    nearWhiteRatio: 0.75,
+    transparentRatio: 0,
+  });
+});
+
 it('falls back when the companion is absent or busy', async () => {
   request.mockRejectedValueOnce(Error('connection refused'));
   expect(await relayAssetDecision(message, sender)).toBeNull();
