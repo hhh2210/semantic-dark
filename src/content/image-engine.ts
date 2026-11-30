@@ -28,13 +28,49 @@ const RASTER_WORKER_ATTRIBUTE = 'data-semantic-dark-raster-worker';
 const READ_ATTRIBUTE = 'data-semantic-dark-image-reading';
 const GUARD_ATTRIBUTE = 'data-semantic-dark-image-guard';
 const STYLE_ID = 'semantic-dark-image-sheet';
+const DIAGRAM_INVERT = 0.88;
+const DIAGRAM_CONTRAST = 1.04;
+const DIAGRAM_FILTER = `invert(${DIAGRAM_INVERT}) hue-rotate(180deg) contrast(${DIAGRAM_CONTRAST})`;
 const IMAGE_STYLE = `
 img[${GUARD_ATTRIBUTE}] { transition: none !important; }
 img[${FILTER_ATTRIBUTE}="dim"]:not([${READ_ATTRIBUTE}]) { filter: brightness(.82) contrast(1.04) !important; }
 img[${FILTER_ATTRIBUTE}="recolor"]:not([${READ_ATTRIBUTE}]) { filter: brightness(0) invert(.92) !important; }
-img[${FILTER_ATTRIBUTE}="diagram-filter"]:not([${READ_ATTRIBUTE}]) { filter: invert(.88) hue-rotate(180deg) contrast(1.04) !important; }
+img[${FILTER_ATTRIBUTE}="diagram-filter"]:not([${READ_ATTRIBUTE}]) { filter: ${DIAGRAM_FILTER} !important; }
 :root[data-semantic-dark-active] img[${FILTER_ATTRIBUTE}="backplate"]:not([data-semantic-dark-updating]):not([${READ_ATTRIBUTE}]) { background-color: white !important; }
 `;
+
+// Compare common, opaque source colors under the same sRGB filter used by the page.
+// Exact output collisions are actionable without a perceptual distance calibration.
+function collapsesDiagramColors(pixels: AssetObservation['pixels']): boolean {
+  const counts = new Map<number, number>();
+  const {data} = pixels;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] !== 255) continue;
+    const rgb = (data[i]! << 16) | (data[i + 1]! << 8) | data[i + 2]!;
+    counts.set(rgb, (counts.get(rgb) ?? 0) + 1);
+  }
+  const minimum = Math.max(8, pixels.width * pixels.height * 0.005);
+  const sourcesByPaint = new Map<number, number[][]>();
+  for (const [rgb, count] of counts) {
+    if (count < minimum) continue;
+    const source = [rgb >> 16, (rgb >> 8) & 255, rgb & 255];
+    const inverted = source.map(byte => DIAGRAM_INVERT * 255 + (1 - 2 * DIAGRAM_INVERT) * byte);
+    // The CSS 180-degree hue rotation reflects each sRGB channel around this luma.
+    const luma = 0.213 * inverted[0]! + 0.715 * inverted[1]! + 0.072 * inverted[2]!;
+    const painted = inverted.map(channel => {
+      const rotated = Math.min(255, Math.max(0, 2 * luma - channel));
+      return Math.round(Math.min(255, Math.max(0, 127.5 + DIAGRAM_CONTRAST * (rotated - 127.5))));
+    });
+    const key = (painted[0]! << 16) | (painted[1]! << 8) | painted[2]!;
+    const others = sourcesByPaint.get(key) ?? [];
+    // Ignore neighboring antialias shades. The 32-step margin and frequency
+    // cutoff are conservative sampling heuristics, not visibility thresholds.
+    if (others.some(other => source.some((v, i) => Math.abs(v - other[i]!) >= 32))) return true;
+    others.push(source);
+    sourcesByPaint.set(key, others);
+  }
+  return false;
+}
 
 function ensureStyle(): void {
   if (document.getElementById(STYLE_ID)) return;
@@ -259,7 +295,10 @@ export class ImageThemeEngine {
         const sourceBackground = probe.report.palette.find((entry) => entry.primaryBackground)?.source;
         const lightSource = sourceBackground !== undefined &&
           relativeLuminance(sourceBackground) >= MIN_INVERTIBLE_BACKGROUND_LUMINANCE;
-        if (probe.report.status === 'recolored' && lightSource) {
+        if (probe.report.status === 'recolored' && lightSource && collapsesDiagramColors(observation.pixels)) {
+          effectiveDecision = {action: 'keep', authority: 'fallback', reason: 'diagram-filter-palette-collision'};
+          rasterStatus = 'abstained:palette-collision';
+        } else if (probe.report.status === 'recolored' && lightSource) {
           rasterStatus = `css-fallback:${cssFallback}`;
         } else if (probe.report.status === 'recolored') {
           effectiveDecision = {action: 'keep', authority: 'fallback', reason: `${cssFallback}-diagram-not-light`};

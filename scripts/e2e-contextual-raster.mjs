@@ -41,6 +41,7 @@ try {
     ...['raster-worker-host.html', 'raster-worker-host.js', 'raster-worker.js']
       .map(name => ['/' + name, [name.endsWith('.js') ? 'text/javascript' : 'text/html', 'dist/' + name]]),
   ]);
+  files.set('/series.svg', files.get('/chart.svg'));
   files.set('/dark.svg', files.get('/chart.svg'));
   await page.route(origin + '/**', async route => {
     const path = new URL(route.request().url()).pathname;
@@ -49,6 +50,7 @@ try {
       let body = await readFile(file[1]);
       // Leave a transparent strip along the right edge of the chart.
       if (file[0] === 'image/svg+xml') body = body.toString().replace('<rect width="640"', '<rect width="620"');
+      if (path === '/series.svg') body = body.replace('#155eef', '#191963').replace('#f79009', '#0000f7');
       if (path === '/dark.svg') body = body.replace('#fafafa', '#191919').replaceAll('#344054', '#ffffff');
       return route.fulfill({contentType: file[0], body});
     }
@@ -94,7 +96,7 @@ try {
   const sampleChart = async () => {
     const png = PNG.sync.read(await image.screenshot());
     const pixel = (x, y) => [...png.data.subarray((y * png.width + x) * 4, (y * png.width + x) * 4 + 3)];
-    return {paper: pixel(5, 5), axis: pixel(72, 60), bar: pixel(135, 155)};
+    return {paper: pixel(5, 5), axis: pixel(72, 60), bar: pixel(135, 155), secondBar: pixel(325, 180)};
   };
   assert.equal(await selected(), '/chart.svg');
   const original = await sampleChart();
@@ -116,6 +118,16 @@ try {
   assert.deepEqual(await sampleChart(), painted);
   await page.evaluate(() => engine.stop());
   assert.deepEqual(await sampleChart(), original);
+  await page.setContent('<picture><source srcset="/series.svg"><img src="/chart.svg" width="640" height="280" alt="bar chart"></picture>');
+  await image.evaluate(img => img.decode());
+  const beforeSeries = await sampleChart();
+  assert.notDeepEqual(beforeSeries.bar, beforeSeries.secondBar);
+  await page.evaluate(() => { window.engine = newEngine(false); engine.start(); });
+  await page.waitForFunction(() => !!document.querySelector('img').dataset.semanticDarkRasterStatus);
+  const afterSeries = await sampleChart();
+  assert.notDeepEqual(afterSeries.bar, afterSeries.secondBar, 'Distinct series painted identically');
+  assert.equal(await image.getAttribute('data-semantic-dark-raster-status'), 'abstained:palette-collision');
+  assert.deepEqual(afterSeries, beforeSeries);
   console.log({original, painted});
   console.log('Passed contextual raster refresh and rollback on Chromium', browser.version());
 } finally {
