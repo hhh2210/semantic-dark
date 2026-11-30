@@ -1,4 +1,4 @@
-import {DEFAULT_DARK_BACKGROUND, parseCssColor, relativeLuminance} from '../color';
+import {compositeSrgb, formatRgba8CssColor, DEFAULT_DARK_BACKGROUND, parseCssColor, relativeLuminance} from '../color';
 
 /** Below this source-background luminance a uniform inversion would brighten the image. */
 const MIN_INVERTIBLE_BACKGROUND_LUMINANCE = 0.5;
@@ -154,15 +154,31 @@ export class ImageThemeEngine {
       image.removeAttribute(RASTER_WORKER_TIME_ATTRIBUTE);
       image.removeAttribute(RASTER_WORKER_ATTRIBUTE);
     }
-    for (const [image, replacement] of this.replacements) {
-      restoreAttribute(image, 'src', replacement.src);
-      restoreAttribute(image, 'srcset', replacement.srcset);
-      restoreAttribute(image, 'sizes', replacement.sizes);
-      URL.revokeObjectURL(replacement.objectUrl);
-    }
-    this.replacements.clear();
+    for (const image of this.replacements.keys()) this.restoreSource(image);
     this.touched.clear();
     this.processed = new WeakSet<HTMLImageElement>();
+  }
+
+  private restoreSource(image: HTMLImageElement): boolean {
+    const replacement = this.replacements.get(image);
+    if (!replacement) return false;
+    // Preserve any attributes the page has since supplied.
+    if (image.getAttribute('src') === replacement.objectUrl) restoreAttribute(image, 'src', replacement.src);
+    if (!image.hasAttribute('srcset')) restoreAttribute(image, 'srcset', replacement.srcset);
+    if (!image.hasAttribute('sizes')) restoreAttribute(image, 'sizes', replacement.sizes);
+    this.replacements.delete(image);
+    URL.revokeObjectURL(replacement.objectUrl);
+    image.removeAttribute(RASTER_ATTRIBUTE);
+    return true;
+  }
+
+  private contextKey(image: HTMLImageElement): string {
+    const owned = this.replacements.get(image)?.objectUrl;
+    // Chromium updates currentSrc and decode dimensions asynchronously after a swap.
+    const resource = owned && image.getAttribute('src') === owned
+      ? JSON.stringify([owned, image.getAttribute('srcset'), image.getAttribute('sizes')])
+      : imageIdentity(image);
+    return this.withActionHidden(image, () => imageContextKey(image, resource));
   }
 
   private scan(root: ParentNode): void {
@@ -181,12 +197,12 @@ export class ImageThemeEngine {
   private async analyze(image: HTMLImageElement, generation: number): Promise<void> {
     let fetched: DecodedImageSource | null = null;
     try {
-      if (!image.complete) await image.decode();
+      if (this.restoreSource(image) || !image.complete) await image.decode();
       if (!this.config.enabled || generation !== this.generation || this.rasterAbort.signal.aborted) return;
       if (image.naturalWidth === 0 || image.naturalHeight === 0) return;
       if (this.mappingPaused) { this.pendingImages.add(image); return; }
       const identity = imageIdentity(image);
-      const context = imageContextKey(image);
+      const context = this.contextKey(image);
       let observation: AssetObservation;
       try {
         observation = this.withActionHidden(image, () => this.observe(image));
@@ -216,7 +232,7 @@ export class ImageThemeEngine {
         image.isConnected && imageIdentity(image) === identity &&
         // The shipped feature router depends on source pixels and configured canvas,
         // not on transient pre-paint colors. Only a contextual provider consumes these.
-        ((!provider && decision.authority !== 'constraint') || imageContextKey(image) === context);
+        ((!provider && decision.authority !== 'constraint') || this.contextKey(image) === context);
       if (!current()) { this.retryStaleImage(image, generation); return; }
       const isCrossOriginRelayed = fetched !== null;
       let effectiveDecision = decision;
@@ -247,17 +263,18 @@ export class ImageThemeEngine {
         }
       }
       this.apply(image, observation.classification, effectiveDecision, crossOriginRasterStatus);
-      // Any decision that read the backdrop must be refreshed when it changes:
-      // transparent logos (numeric constraint) and every provider decision.
-      if (provider !== undefined ||
-          (observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01)) {
-        this.contexts.set(image, imageContextKey(image));
-        this.watchAncestors(image);
-      }
       // Never write relayed cross-origin bytes back into a page-origin blob URL
       // where page script could read them; relayed diagrams use the gated CSS filter.
       if (effectiveDecision.action === 'diagram' && !isCrossOriginRelayed) {
         await this.applyRasterDiagram(image, current, generation);
+        if (!this.config.enabled || generation !== this.generation) return;
+      }
+      // Any decision that read the backdrop must be refreshed when it changes:
+      // transparent logos (numeric constraint) and every provider decision.
+      if (provider !== undefined ||
+          (observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01)) {
+        this.contexts.set(image, this.contextKey(image));
+        this.watchAncestors(image);
       }
     } catch {
       // Unreachable/tainted and undecodable resources are intentionally kept.
@@ -271,12 +288,13 @@ export class ImageThemeEngine {
     if (!this.config.enabled || this.mappingPaused) return;
     for (const [image, context] of this.contexts) {
       if (!image.isConnected) {
+        this.restoreSource(image);
         this.contexts.delete(image); this.processed.delete(image); this.touched.delete(image);
         for (const attribute of [FILTER_ATTRIBUTE, KIND_ATTRIBUTE, ACTION_ATTRIBUTE, REASON_ATTRIBUTE]) image.removeAttribute(attribute);
         continue;
       }
       this.watchAncestors(image);
-      if (!force && imageContextKey(image) === context) continue;
+      if (!force && this.contextKey(image) === context) continue;
       this.contexts.delete(image);
       this.processed.delete(image);
       this.queue(image);
@@ -351,7 +369,7 @@ export class ImageThemeEngine {
       pixels, naturalWidth: image.naturalWidth, naturalHeight: image.naturalHeight,
       classification, canvasBackground: this.config.background,
       elementBackground: getComputedStyle(image).backgroundColor,
-      parentBackground: image.parentElement ? getComputedStyle(image.parentElement).backgroundColor : '',
+      parentBackground: ancestorBackground(image, this.config.background),
       simpleBackdrop: classification.kind === 'icon' && hasSimpleImageBackdrop(image),
     };
   }
@@ -456,17 +474,23 @@ export function hasSimpleImageBackdrop(image: HTMLImageElement): boolean {
   return true;
 }
 
+function ancestorBackground(image: HTMLImageElement, canvas: string): string {
+  let accumulated = {r: 0, g: 0, b: 0, a: 0};
+  for (let element = image.parentElement; element && accumulated.a < 1; element = element.parentElement) {
+    const color = parseCssColor(getComputedStyle(element).backgroundColor);
+    if (color) accumulated = compositeSrgb(accumulated, color);
+  }
+  return formatRgba8CssColor(compositeSrgb(accumulated, parseCssColor(canvas) ?? DEFAULT_DARK_BACKGROUND));
+}
+
 // Own filter/backplate attributes do not enter this key; it is recorded after paint.
-function imageContextKey(image: HTMLImageElement): string {
+function imageContextKey(image: HTMLImageElement, resource: string): string {
   const ancestors: string[] = [];
   for (let element: Element | null = image; element; element = element.parentElement) {
     const style = getComputedStyle(element);
-    ancestors.push(style.opacity, style.filter, style.backdropFilter, style.mixBlendMode);
+    ancestors.push(style.backgroundColor, style.backgroundImage, style.opacity, style.filter, style.backdropFilter, style.mixBlendMode);
   }
-  return JSON.stringify([imageIdentity(image), image.className,
-    image.style.backgroundColor, image.style.backgroundImage,
-    image.style.getPropertyValue('--semantic-dark-background'),
-    image.parentElement ? getComputedStyle(image.parentElement).backgroundColor : '', ...ancestors]);
+  return JSON.stringify([resource, image.className, ...ancestors]);
 }
 
 interface DecodedImageSource {
