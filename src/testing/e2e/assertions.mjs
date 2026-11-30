@@ -36,6 +36,16 @@ export async function readPageState(page) {
     const titleStyle = getComputedStyle(title);
     const diagramSrc = diagram.getAttribute('src');
     const diagramCurrentSrc = diagram.currentSrc;
+    let diagramPixels;
+    if (diagramCurrentSrc.startsWith('blob:') && diagram.complete && diagram.naturalWidth) {
+      const canvas = document.createElement('canvas');
+      canvas.width = diagram.naturalWidth;
+      canvas.height = diagram.naturalHeight;
+      const ctx = canvas.getContext('2d', {willReadFrequently: true});
+      ctx.drawImage(diagram, 0, 0);
+      const rgb = (x, y) => [...ctx.getImageData(x, y, 1, 1).data].slice(0, 3);
+      diagramPixels = {paper: rgb(5, 5), axis: rgb(72, 60), bar: rgb(135, 155)};
+    }
     const categoryStyle = getComputedStyle(category);
     const categoryCells = [...document.querySelectorAll('.benchmark-category-cell')];
     if (categoryCells.length !== 2) {
@@ -69,8 +79,8 @@ export async function readPageState(page) {
       diagramRasterWorker: diagram.getAttribute('data-semantic-dark-raster-worker'),
       diagramSrc,
       diagramCurrentSrc,
-      diagramUsesBlob: diagramSrc?.startsWith('blob:') === true ||
-        diagramCurrentSrc.startsWith('blob:'),
+      diagramUsesBlob: diagramCurrentSrc.startsWith('blob:'),
+      diagramPixels,
       categoryGradientProcessed: category.hasAttribute('data-semantic-dark-background-image'),
       categoryGradient: categoryStyle.backgroundImage,
       categoryGradientVariable: category.style.getPropertyValue('--semantic-dark-background-image'),
@@ -103,6 +113,7 @@ export async function waitForProcessedState(page, timeout = 15_000) {
       title?.hasAttribute('data-semantic-dark-color') &&
       image?.hasAttribute('data-semantic-dark-image-kind') &&
       diagram?.hasAttribute('data-semantic-dark-raster-status') &&
+      diagram.complete && diagram.currentSrc === diagram.src &&
       diagram?.hasAttribute('data-semantic-dark-raster-ms') &&
       diagram?.hasAttribute('data-semantic-dark-raster-main-ms') &&
       diagram?.hasAttribute('data-semantic-dark-raster-dispatch-ms') &&
@@ -197,6 +208,10 @@ export function verifyTransformedState(state) {
   assert.equal(state.diagramRasterStatus, 'recolored',
     `Raster diagram transform did not complete: ${state.diagramRasterStatus}`);
   assert.equal(state.diagramUsesBlob, true, 'Raster diagram did not install a local Blob result');
+  const {paper, axis, bar} = state.diagramPixels;
+  assert.ok(relativeLuminance(paper) < 0.15, `Raster paper remained light: ${paper}`);
+  assert.ok(contrastRatio(axis, paper) >= 3, `Raster axis lost contrast: ${axis} on ${paper}`);
+  assert.ok(contrastRatio(bar, paper) >= 3, `Raster bar lost contrast: ${bar} on ${paper}`);
   assert.equal(state.diagramRasterWorker, 'dedicated',
     `Raster diagram did not use its dedicated worker: ${state.diagramRasterWorker}`);
   for (const [name, raw, value] of [

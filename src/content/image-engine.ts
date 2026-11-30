@@ -62,6 +62,16 @@ export class ImageThemeEngine {
   private watchedAncestors = new WeakSet<Element>();
   private contextRefresh: ReturnType<typeof setTimeout> | null = null;
   private mappingPaused = false;
+  private pictureSources = new WeakMap<HTMLImageElement, string>();
+  private readonly onPictureLoad = (event: Event): void => {
+    const image = event.target;
+    if (!(image instanceof HTMLImageElement) || !this.pictureSources.has(image) ||
+        this.pictureSources.get(image) === image.currentSrc) return;
+    image.removeAttribute(FILTER_ATTRIBUTE);
+    image.removeAttribute(RASTER_ATTRIBUTE);
+    this.processed.delete(image);
+    this.queue(image);
+  };
   private readonly pendingImages = new Set<HTMLImageElement>();
   private readonly retryTimers = new Map<HTMLImageElement, ReturnType<typeof setTimeout>>();
   private intersection: IntersectionObserver | null = null;
@@ -85,6 +95,7 @@ export class ImageThemeEngine {
         }
       }, {rootMargin: '300px'});
     }
+    document.addEventListener('load', this.onPictureLoad, true);
     this.scan(document);
     this.mutations = new MutationObserver((records) => {
       if (records.length) this.scheduleContextRefresh();
@@ -128,6 +139,8 @@ export class ImageThemeEngine {
   stop(): void {
     this.generation += 1;
     this.mappingPaused = false;
+    document.removeEventListener('load', this.onPictureLoad, true);
+    this.pictureSources = new WeakMap();
     this.pendingImages.clear();
     this.contexts.clear();
     this.watchedAncestors = new WeakSet<Element>();
@@ -201,6 +214,8 @@ export class ImageThemeEngine {
       if (!this.config.enabled || generation !== this.generation || this.rasterAbort.signal.aborted) return;
       if (image.naturalWidth === 0 || image.naturalHeight === 0) return;
       if (this.mappingPaused) { this.pendingImages.add(image); return; }
+      const picture = image.parentElement?.localName === 'picture';
+      if (picture) this.pictureSources.set(image, image.currentSrc);
       const identity = imageIdentity(image);
       const context = this.contextKey(image);
       let observation: AssetObservation;
@@ -214,11 +229,11 @@ export class ImageThemeEngine {
         if (this.mappingPaused) { this.pendingImages.add(image); return; }
         if (imageIdentity(image) !== identity) { this.retryStaleImage(image, generation); return; }
         const decodedSource = fetched.source;
-        observation = {
-          ...this.withActionHidden(image, () => this.observe(image, decodedSource)),
-          diagramRendering: 'css-filter',
-        };
+        observation = this.withActionHidden(image, () => this.observe(image, decodedSource));
       }
+      // Leave responsive source selection under browser control, including media changes.
+      const cssFallback = fetched ? 'cross-origin' : picture ? 'picture' : undefined;
+      if (cssFallback) observation.diagramRendering = 'css-filter';
       // Contextual logo decisions must not consume the temporary transparent base.
       if (document.documentElement.hasAttribute('data-semantic-dark-prepaint') &&
           observation.classification.kind === 'icon' && observation.classification.features.transparentRatio > 0.01) {
@@ -234,10 +249,9 @@ export class ImageThemeEngine {
         // not on transient pre-paint colors. Only a contextual provider consumes these.
         ((!provider && decision.authority !== 'constraint') || this.contextKey(image) === context);
       if (!current()) { this.retryStaleImage(image, generation); return; }
-      const isCrossOriginRelayed = fetched !== null;
       let effectiveDecision = decision;
-      let crossOriginRasterStatus: string | undefined;
-      if (decision.action === 'diagram' && isCrossOriginRelayed) {
+      let rasterStatus: string | undefined;
+      if (decision.action === 'diagram' && cssFallback) {
         const darkBackground = parseCssColor(this.config.background) ?? DEFAULT_DARK_BACKGROUND;
         const probe = recolorRasterDiagram(observation.pixels, darkBackground);
         // The probe also accepts dark-background diagrams (it maps them onto the
@@ -246,10 +260,10 @@ export class ImageThemeEngine {
         const lightSource = sourceBackground !== undefined &&
           relativeLuminance(sourceBackground) >= MIN_INVERTIBLE_BACKGROUND_LUMINANCE;
         if (probe.report.status === 'recolored' && lightSource) {
-          crossOriginRasterStatus = 'css-fallback:cross-origin';
+          rasterStatus = `css-fallback:${cssFallback}`;
         } else if (probe.report.status === 'recolored') {
-          effectiveDecision = {action: 'keep', authority: 'fallback', reason: 'cross-origin-diagram-not-light'};
-          crossOriginRasterStatus = 'abstained:not-light-background';
+          effectiveDecision = {action: 'keep', authority: 'fallback', reason: `${cssFallback}-diagram-not-light`};
+          rasterStatus = 'abstained:not-light-background';
         } else {
           // Raster safety gate abstained: never apply blind CSS inversion;
           // fall back to dim only when the underlying policy is dim, else keep.
@@ -257,15 +271,15 @@ export class ImageThemeEngine {
           effectiveDecision = {
             action: fallbackAction,
             authority: 'fallback',
-            reason: `cross-origin-raster-abstained:${probe.report.reason ?? 'unknown'}`,
+            reason: `${cssFallback}-raster-abstained:${probe.report.reason ?? 'unknown'}`,
           };
-          crossOriginRasterStatus = `abstained:${probe.report.reason ?? 'unknown'}`;
+          rasterStatus = `abstained:${probe.report.reason ?? 'unknown'}`;
         }
       }
-      this.apply(image, observation.classification, effectiveDecision, crossOriginRasterStatus);
+      this.apply(image, observation.classification, effectiveDecision, rasterStatus);
       // Never write relayed cross-origin bytes back into a page-origin blob URL
       // where page script could read them; relayed diagrams use the gated CSS filter.
-      if (effectiveDecision.action === 'diagram' && !isCrossOriginRelayed) {
+      if (effectiveDecision.action === 'diagram' && !cssFallback) {
         await this.applyRasterDiagram(image, current, generation);
         if (!this.config.enabled || generation !== this.generation) return;
       }
@@ -378,7 +392,7 @@ export class ImageThemeEngine {
     image: HTMLImageElement,
     classification: VisualResourceClassification,
     decision: AssetDecision,
-    crossOriginRasterStatus?: string,
+    rasterStatus?: string,
   ): void {
     image.removeAttribute(FILTER_ATTRIBUTE);
     image.removeAttribute(RASTER_ATTRIBUTE);
@@ -388,14 +402,12 @@ export class ImageThemeEngine {
     image.setAttribute(ACTION_ATTRIBUTE, `${decision.authority}:${decision.action}`);
     if (decision.action === 'dim' || decision.action === 'monochrome' || decision.action === 'backplate') {
       image.setAttribute(FILTER_ATTRIBUTE, decision.action === 'monochrome' ? 'recolor' : decision.action);
-    } else if (decision.action === 'diagram' && crossOriginRasterStatus === 'css-fallback:cross-origin') {
+    } else if (decision.action === 'diagram' && rasterStatus?.startsWith('css-fallback:')) {
       image.setAttribute(FILTER_ATTRIBUTE, 'diagram-filter');
     }
-    if (crossOriginRasterStatus) {
-      image.setAttribute(RASTER_ATTRIBUTE, crossOriginRasterStatus);
+    if (rasterStatus) {
+      image.setAttribute(RASTER_ATTRIBUTE, rasterStatus);
     }
-    // Same-origin diagrams are rewritten asynchronously via the raster worker;
-    // cross-origin relayed diagrams stay on gated CSS filter so pixels never leak to the page.
   }
 
   private async applyRasterDiagram(
