@@ -9,6 +9,7 @@ const COLOR_FUNCTIONS = new Set([
   'color',
   'hsl',
   'hsla',
+  'lab',
   'oklab',
   'oklch',
   'rgb',
