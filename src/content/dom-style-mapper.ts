@@ -15,6 +15,8 @@ interface PaintSnapshot {
   color: string;
   backgroundColor: string;
   backgroundImage: string;
+  backgroundSize: string;
+  backgroundRepeat: string;
   textDecorationLine: string;
   textDecorationColor: string;
   caretColor: string;
@@ -48,6 +50,8 @@ function snapshot(style: CSSStyleDeclaration): PaintSnapshot {
     color: style.color,
     backgroundColor: style.backgroundColor,
     backgroundImage: style.backgroundImage,
+    backgroundSize: style.backgroundSize,
+    backgroundRepeat: style.backgroundRepeat,
     textDecorationLine: style.textDecorationLine,
     textDecorationColor: style.textDecorationColor,
     caretColor: style.caretColor,
@@ -140,8 +144,19 @@ function normalizedColor(value: string): string {
   return parsed ? formatRgba8CssColor(parsed) : value;
 }
 
+// A sized, non-tiling gradient may only paint a banner; text elsewhere in the
+// same box (including descendants) sees the exposed surface.
+function gradientBackdrops(gradient: GradientMapResult, uncovered: readonly string[]) {
+  return [...gradient.readabilityBackgrounds, ...uncovered];
+}
+
+function exposedBackdrops(style: PaintSnapshot, underlying: readonly string[]) {
+  return style.backgroundSize && !['auto', 'auto auto', 'cover', '100% 100%'].includes(style.backgroundSize) &&
+    /no-repeat|space/.test(style.backgroundRepeat) ? underlying : [];
+}
+
 function readableText(color: string, alreadyMapped: boolean, backdrops: readonly string[],
-  gradient: GradientMapResult | null, config: ThemeConfig) {
+  gradient: GradientMapResult | null, config: ThemeConfig, uncovered: readonly string[] = []) {
   const mapped = alreadyMapped ? color : mapColor(color, {role: 'text', minContrast: 1});
   const foreground = parseCssColor(mapped);
   if (!foreground) return {color: mapped, gradient};
@@ -150,7 +165,7 @@ function readableText(color: string, alreadyMapped: boolean, backdrops: readonly
   let repaired = solve(backdrops);
   if (!repaired && gradient) {
     gradient = darkenGradientForText(gradient, config.minimumTextContrast);
-    repaired = solve(gradient.readabilityBackgrounds);
+    repaired = solve(gradientBackdrops(gradient, uncovered));
   }
   return {color: formatRgba8CssColor(repaired ?? foreground), gradient};
 }
@@ -220,9 +235,10 @@ function mapPseudo(
   const preservePseudoText = inheritsMappedHostColor || (transparentBg && hostPreservedDark);
   if (pseudoHasText(style.content) && !isTransparent(style.color)) {
     const foreground = inheritsMappedHostColor ? getComputedStyle(element).color : style.color;
-    const backdrops = gradient?.readabilityBackgrounds ?? (transparentBg
-      ? inheritedBackdrops(element, background) : [background]);
-    const readable = readableText(foreground, preservePseudoText, backdrops, gradient, config);
+    const underlying = transparentBg ? inheritedBackdrops(element, background) : [background];
+    const uncovered = exposedBackdrops(style, underlying);
+    const backdrops = gradient ? gradientBackdrops(gradient, uncovered) : underlying;
+    const readable = readableText(foreground, preservePseudoText, backdrops, gradient, config, uncovered);
     if (!inheritsMappedHostColor || readable.color !== normalizedColor(foreground)) {
       element.style.setProperty(VAR[`${prefix}Color`], readable.color);
       element.setAttribute(ATTR[`${prefix}Color`], '');
@@ -299,8 +315,9 @@ export function mapElementStyles(element: HTMLElement, config: ThemeConfig): boo
   const effectiveSurfaceBackdrop = preservedDark
     ? formatRgba8CssColor(preservedDark.effectiveBackdrop)
     : background;
-  let backdrops = gradient?.readabilityBackgrounds ?? (transparentBg
-    ? inheritedBackdrops(element.parentElement, background) : [effectiveSurfaceBackdrop]);
+  const underlying = transparentBg ? inheritedBackdrops(element.parentElement, background) : [effectiveSurfaceBackdrop];
+  const uncovered = gradient ? exposedBackdrops(style, underlying) : [];
+  let backdrops = gradient ? gradientBackdrops(gradient, uncovered) : underlying;
   if (ownsRenderedText(element) && !isTransparent(style.color)) {
     const readable = readableText(
       style.color,
@@ -308,8 +325,12 @@ export function mapElementStyles(element: HTMLElement, config: ThemeConfig): boo
       backdrops,
       gradient,
       config,
+      uncovered,
     );
-    mapsOwnColor = !inheritsMappedColor || readable.color !== normalizedColor(style.color);
+    // An authored a:visited span/h2 rule can paint a different color even
+    // when CSSOM reports the same inherited color as the unvisited anchor.
+    mapsOwnColor = !inheritsMappedColor || readable.color !== normalizedColor(style.color) ||
+      element.closest('a[href]') !== null;
     if (mapsOwnColor) {
       element.style.setProperty(VAR.color, readable.color);
       element.setAttribute(ATTR.color, '');
@@ -318,7 +339,7 @@ export function mapElementStyles(element: HTMLElement, config: ThemeConfig): boo
     gradient = readable.gradient;
     if (gradient) {
       element.style.setProperty(VAR.backgroundImage, gradient.css);
-      backdrops = gradient.readabilityBackgrounds;
+      backdrops = gradientBackdrops(gradient, uncovered);
     }
   }
   mappedBackdrops.set(element, backdrops);

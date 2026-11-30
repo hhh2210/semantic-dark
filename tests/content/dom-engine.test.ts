@@ -1,5 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {contrastRatio, parseCssColor} from '../../src/color';
 import {DomThemeEngine} from '../../src/content/dom-engine';
 import {DOM_ATTRIBUTE, domOverrideCss} from '../../src/content/dom-style-contract';
 import {PREPAINT_ATTRIBUTE} from '../../src/content/prepaint';
@@ -397,6 +398,28 @@ describe('DomThemeEngine', () => {
 
     expect(card.hasAttribute('data-semantic-dark-background')).toBe(false);
     expect(card.style.getPropertyValue('--semantic-dark-background')).toBe('');
+  });
+
+  it('keeps text below a non-repeating gradient banner readable against the exposed card', async () => {
+    document.body.innerHTML = `<section style="background-color:white;background-image:linear-gradient(#1857b6,#1857b6);
+      background-size:100% 60px;background-repeat:no-repeat"><h1 style="margin-top:90px;color:#2e3743">Author</h1></section>`;
+    const engine = new DomThemeEngine(DEFAULT_THEME);
+    running.push(engine);
+    engine.start();
+    await nextTask();
+    const fg = parseCssColor(getComputedStyle(document.querySelector('h1')!).color)!;
+    const bg = parseCssColor(getComputedStyle(document.querySelector('section')!).backgroundColor)!;
+    expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(DEFAULT_THEME.minimumTextContrast);
+  });
+
+  it('protects nested link text when visited-only rules can override inherited color', async () => {
+    document.body.innerHTML = `<a href="/paper"><h2><span>Paper title</span></h2></a>`;
+    const engine = new DomThemeEngine(DEFAULT_THEME);
+    running.push(engine);
+    engine.start();
+    await nextTask();
+    expect(document.querySelector('h2')!.hasAttribute(DOM_ATTRIBUTE.color)).toBe(true);
+    expect(document.querySelector('span')!.hasAttribute(DOM_ATTRIBUTE.color)).toBe(true);
   });
 
   it('jointly maps gradient-backed labels and their text for readability', async () => {
