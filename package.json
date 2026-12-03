@@ -25,7 +25,7 @@
     "diagnose:native-dark": "node scripts/diagnose-native-dark.mjs",
     "evidence:m0-v2": "tsx scripts/m0-v2-evidence.ts",
     "build": "node scripts/build.mjs",
-    "e2e": "pnpm build && node scripts/e2e.mjs",
+    "e2e": "pnpm build && node scripts/e2e.mjs && node scripts/e2e-contextual-raster.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
