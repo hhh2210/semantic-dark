@@ -72,10 +72,60 @@ describe('official theme probe and restore', () => {
     const lane = new OfficialThemeLane({hostname: () => 'www.bilibili.com'});
     expect(lane.activate()).toBe(true);
     expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(document.documentElement.classList.contains('bili_dark')).toBe(true);
     expect(document.body.classList.contains('dark')).toBe(true);
     lane.restore();
     expect(document.documentElement.className).toBe('app');
     expect(document.body.className).toBe('main');
+  });
+
+  it('switches the Bilibili player palette and preserves site replacements', async () => {
+    const base = 'https://s1.hdslb.com/bfs/seed/jinkela/short/bili-theme/';
+    const link = document.createElement('link');
+    link.setAttribute('data-official-theme-test', '');
+    link.rel = 'stylesheet';
+    link.id = '__css-map__';
+    link.href = base + 'light.css';
+    document.head.append(link);
+    const lane = new OfficialThemeLane({hostname: () => 'www.bilibili.com'});
+    lane.activate();
+    expect(link.href).toBe(base + 'dark.css');
+    // A previous CSSStyleSheet can remain attached until the new resource loads.
+    Object.defineProperty(link, 'sheet', {configurable: true, value: {href: base + 'light.css'}});
+    const pending = lane.settle(new AbortController().signal);
+    link.dispatchEvent(new Event('error'));
+    expect(await pending).toBe(false);
+    lane.restore();
+    expect(link.href).toBe(base + 'light.css');
+    lane.activate();
+    Object.defineProperty(link, 'sheet', {configurable: true, value: {href: link.href}});
+    expect(await lane.settle(new AbortController().signal)).toBe(true);
+    link.href = base + 'another.css';
+    lane.restore();
+    expect(link.href).toBe(base + 'another.css');
+  });
+
+  it('requires a known host, exact HTTPS palette URL and authored stylesheet identity', () => {
+    const link = document.createElement('link');
+    link.setAttribute('data-official-theme-test', '');
+    link.rel = 'stylesheet';
+    link.id = '__css-map__';
+    const light = 'https://s1.hdslb.com/bfs/seed/jinkela/short/bili-theme/light.css';
+    document.head.append(link);
+    const hasPalette = (host = 'www.bilibili.com') =>
+      probeOfficialTheme(document, host).recipes.some((recipe) => recipe.type === 'stylesheet' && recipe.replacement);
+    for (const url of [light + '?variant=1', light.replace('https:', 'http:'), light.replace('.com/', '.com.example/'), light.replace('light.css', 'other.css')]) {
+      link.href = url;
+      expect(hasPalette()).toBe(false);
+    }
+    link.href = light;
+    expect(hasPalette('example.com')).toBe(false);
+    link.id = 'another-map';
+    expect(hasPalette()).toBe(false);
+    link.id = '__css-map__';
+    expect(hasPalette()).toBe(true);
+    link.integrity = 'sha256-pinnedBySite';
+    expect(hasPalette()).toBe(false);
   });
 
   it('does not invent an official switch on an ordinary light page', () => {

@@ -20,7 +20,7 @@
 | 布尔属性 | 已存在的 `dark="false"` / `data-dark-mode="false"` → `true`（**不会**凭空给 html 加 `dark=""`） |
 | 通用 class | `light-theme` / `theme-light` / `light-mode` / `day` 等精确 token 换成暗色对应项 |
 | 备用样式表 | `rel=alternate stylesheet` 且 title 含 Dark/Night，或 `prefers-color-scheme: dark` 被 `disabled`/`media=none` |
-| 种子 | 知乎 `html[data-theme=dark]`；B 站 `html.dark`+`body.dark`+`lab-style=dark`；掘金 `data-theme`+`.dark-theme` |
+| 种子 | 知乎 `html[data-theme=dark]`；B 站首页 `html.bili_dark`、视频页第一方 `#__css-map__` 样式表；掘金 `data-theme`+`.dark-theme` |
 | 确认门 | 只认视觉变暗。我们自己写下的 dark marker **不够** |
 
 不要点按钮。不要改 URL `?theme=dark`。不要为了“看起来暗了”去点 Darkmode.js / Dark Reader 挂件。
@@ -97,7 +97,7 @@
 
 ### 3. B 站 cookie `theme_style`
 
-代码现在只加 `.dark` / `lab-style`。请在 www / t / live / space 各开一次（能 loaded 的）：
+已在 www 首页和视频页验证可逆的官方开关，见 [OFFICIAL-THEME.md](OFFICIAL-THEME.md)。其余 t / live / space 子站仍待验证：
 
 - 只加 class，不写 cookie，刷新或点进视频后官方暗色是否还在
 - `theme_style=dark` 会不会同步账号偏好

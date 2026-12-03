@@ -316,13 +316,13 @@ export class ThemeController {
         this.setPendingOfficialGeneration(null);
         continue;
       }
-      await this.officialTheme.settle?.(signal);
+      const loaded = await this.officialTheme.settle?.(signal);
       if (!this.isCurrentProbe(generation)) return 'failed';
       flushDocumentStyle(document.documentElement);
       await this.stableDelay();
       if (!this.isCurrentProbe(generation)) return 'failed';
       const after = this.sampleAuthoredTheme();
-      if (officialThemeLooksApplied(after)) {
+      if (loaded !== false && officialThemeLooksApplied(after)) {
         this.deactivate();
         this.officialFailures = 0;
         this.setPendingOfficialGeneration(null);

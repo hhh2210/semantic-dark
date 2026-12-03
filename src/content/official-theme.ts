@@ -10,7 +10,7 @@ export {
 export interface OfficialThemeLaneLike {
   probe(): OfficialThemeProbe;
   activate(recipes?: readonly OfficialThemeRecipe[]): boolean;
-  settle?(signal: AbortSignal): Promise<void>;
+  settle?(signal: AbortSignal): Promise<boolean | void>;
   restore(): void;
   isApplied(): boolean;
 }
@@ -22,7 +22,7 @@ export interface OfficialThemeLaneOptions {
 
 interface OfficialThemeSession {
   undo: Array<() => void>;
-  stylesheets: HTMLLinkElement[];
+  stylesheets: Array<{link: HTMLLinkElement; expectedHref?: string}>;
 }
 
 export class OfficialThemeLane implements OfficialThemeLaneLike {
@@ -49,8 +49,11 @@ export class OfficialThemeLane implements OfficialThemeLaneLike {
     return true;
   }
 
-  async settle(signal: AbortSignal): Promise<void> {
-    await Promise.all(this.session?.stylesheets.map((link) => waitForStylesheet(link, signal)) ?? []);
+  async settle(signal: AbortSignal): Promise<boolean> {
+    const sheets = this.session?.stylesheets ?? [];
+    await Promise.all(sheets.map(({link, expectedHref}) => waitForStylesheet(link, signal, expectedHref)));
+    return sheets.every(({link, expectedHref}) => !expectedHref ||
+      (link.isConnected && link.href === expectedHref && link.sheet?.href === expectedHref));
   }
 
   restore(): void {
@@ -74,6 +77,18 @@ export class OfficialThemeLane implements OfficialThemeLaneLike {
       const media = link.getAttribute('media');
       const rel = link.rel;
       const type = link.type;
+      if (recipe.replacement) {
+        const {id, from, to} = recipe.replacement;
+        if (link.id !== id || link.href !== from || disabled || link.integrity) return;
+        session.undo.push(() => {
+          if (link.id === id && link.getAttribute('href') === to && link.rel === rel && link.type === type) {
+            restoreAttribute(link, 'href', href);
+          }
+        });
+        link.href = to;
+        session.stylesheets.push({link, expectedHref: to});
+        return;
+      }
       session.undo.push(() => {
         // A replaced or repurposed resource belongs to the site now.
         if (link.getAttribute('href') !== href || link.title !== title ||
@@ -85,7 +100,7 @@ export class OfficialThemeLane implements OfficialThemeLaneLike {
       });
       link.disabled = recipe.disabled;
       link.media = recipe.media;
-      session.stylesheets.push(link);
+      session.stylesheets.push({link});
       return;
     }
     const element = recipe.target === 'html' ? this.documentRef.documentElement : this.documentRef.body;
@@ -121,8 +136,9 @@ function restoreAttribute(element: Element, name: string, value: string | null):
   else element.setAttribute(name, value);
 }
 
-function waitForStylesheet(link: HTMLLinkElement, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || link.sheet || !link.isConnected) return Promise.resolve();
+function waitForStylesheet(link: HTMLLinkElement, signal: AbortSignal, expectedHref?: string): Promise<void> {
+  const ready = expectedHref ? link.sheet?.href === expectedHref : !!link.sheet;
+  if (signal.aborted || ready || !link.isConnected) return Promise.resolve();
   return new Promise((resolve) => {
     const finish = (): void => {
       clearTimeout(timer);

@@ -5,8 +5,8 @@ should use that theme. Sites without one should get the Semantic Dark
 transform, and that transform should look good.
 
 This is **not** a long-term per-site CSS patch database. `PLAN.md` still forbids
-growing one. Official support is a reversible root-marker activation sitting
-beside native-dark detection.
+growing one. The extension activates a reversible first-party theme and checks the resulting
+page colors.
 
 ## Policy (automatic mode, system dark)
 
@@ -29,7 +29,7 @@ beside native-dark detection.
 Manual force-on restores any official mutation first, then applies the
 transform. System light and site disable restore it as well.
 
-The lane does not click theme toggles, rewrite URLs, or write cookies. Cookie
+The lane leaves the page URL, account preferences, and cookies untouched. Cookie
 persistence (for example Bilibili `theme_style`) is left to live investigation
 in [MANUS-OFFICIAL-THEME-HANDOFF.md](MANUS-OFFICIAL-THEME-HANDOFF.md).
 
@@ -50,18 +50,20 @@ Declaring `color-scheme: light dark` without a switch we can flip is **not**
 treated as a recipe. If the site does not follow the system, the transform
 lane still runs.
 
-**Seed catalog.** Host-suffix recipes for sites whose official CSS is driven by
-a known root marker even when the light page has no `data-theme=light` yet:
+**Seed catalog.** Host-suffix recipes activate known first-party themes even
+when the light page has no `data-theme=light` yet:
 
 | Site | Host suffix | Official switch |
 | --- | --- | --- |
 | Zhihu | `zhihu.com` | `html[data-theme="dark"]` |
-| Bilibili | `bilibili.com` | `html.dark`, `body.dark`, `html[lab-style="dark"]` |
+| Bilibili | `bilibili.com` | `html.bili_dark` (homepage), `html.dark`, `body.dark`, `html[lab-style="dark"]`, or the player’s first-party `#__css-map__` palette link |
 | Juejin | `juejin.cn` | `data-theme="dark"` plus `.dark-theme` on html/body |
 
 These entries exist so daily-use Chinese sites with first-party dark CSS are
-not inverted on top of that CSS. New seeds must be reversible root markers
-with conditional restoration, not injected stylesheets. Unknown switches go to the
+not inverted on top of that CSS. On the Bilibili player, the extension can switch an existing palette link from
+the known first-party `light.css` to its `dark.css` sibling. It checks that the
+new sheet loaded and the page became dark, then restores the original href
+when leaving the theme if the site still uses that link. Unknown switches go to the
 Manus handoff instead of growing this table by guesswork.
 
 ## Status surface

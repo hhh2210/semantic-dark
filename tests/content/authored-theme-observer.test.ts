@@ -74,6 +74,19 @@ describe('authored theme suspension', () => {
     expect(changed).toHaveBeenCalledTimes(1);
   });
 
+  it('rechecks a late player palette id and ignores unrelated id changes', async () => {
+    const {changed, link} = setup();
+    link.id = 'ordinary-stylesheet';
+    await tick();
+    expect(changed).not.toHaveBeenCalled();
+    link.id = '__css-map__';
+    await tick();
+    expect(changed).toHaveBeenCalledWith(true);
+    link.removeAttribute('id');
+    await tick();
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
   it('ignores extension stylesheet attributes as well as its insertions and loads', async () => {
     const {changed} = setup();
     const style = document.createElement('style');

@@ -27,7 +27,7 @@ export const OFFICIAL_THEME_SEED: readonly OfficialThemeSite[] = [
     id: 'bilibili',
     hostSuffixes: ['bilibili.com'],
     mutations: [
-      {type: 'class', target: 'html', add: ['dark']},
+      {type: 'class', target: 'html', add: ['dark', 'bili_dark']},
       {type: 'class', target: 'body', add: ['dark']},
       {type: 'attribute', target: 'html', name: 'lab-style', value: 'dark'},
     ],

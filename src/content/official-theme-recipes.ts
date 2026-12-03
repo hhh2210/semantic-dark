@@ -26,6 +26,7 @@ export type OfficialThemeRecipe = OfficialThemeMutation | {
   link: HTMLLinkElement;
   disabled: boolean;
   media: string;
+  replacement?: {id: string; from: string; to: string};
 };
 
 export interface OfficialThemeProbe {
@@ -37,16 +38,26 @@ export interface OfficialThemeProbe {
 }
 
 const DARK_STYLESHEET_TITLE = /\b(dark|night|black|nocturne)\b/i;
+const BILIBILI_PALETTE = 'https://s1.hdslb.com/bfs/seed/jinkela/short/bili-theme/';
 
 export function probeOfficialTheme(root: Document, host: string): OfficialThemeProbe {
   const site = matchOfficialThemeSite(host);
   const generic = genericRecipes(root);
-  const recipes = dedupeRecipes([...(site?.mutations ?? []), ...generic]);
+  const palette = site?.id === 'bilibili' ? root.getElementById('__css-map__') : null;
+  const recipes = [...(site?.mutations ?? []), ...generic];
+  if (palette instanceof HTMLLinkElement && palette.parentElement === root.head && isStylesheetLink(palette) &&
+    palette.rel.toLowerCase() === 'stylesheet' && !palette.disabled && !palette.integrity &&
+    palette.href === BILIBILI_PALETTE + 'light.css') {
+    recipes.push({
+      type: 'stylesheet', link: palette, disabled: false, media: palette.media,
+      replacement: {id: palette.id, from: palette.href, to: BILIBILI_PALETTE + 'dark.css'},
+    });
+  }
   return {
     capable: recipes.length > 0,
     source: probeSource(site, generic),
     catalogId: site?.id ?? null,
-    recipes,
+    recipes: dedupeRecipes(recipes),
     targets: {html: root.documentElement, body: root.body},
   };
 }
@@ -55,8 +66,13 @@ export function probeOfficialTheme(root: Document, host: string): OfficialThemeP
 export function officialThemeCandidates(probe: OfficialThemeProbe): OfficialThemeRecipe[][] {
   const roots = probe.recipes.filter((recipe) => recipe.type !== 'stylesheet');
   const stylesheets = new Map<string | HTMLLinkElement, OfficialThemeRecipe[]>();
+  const replacements: OfficialThemeRecipe[][] = [];
   for (const recipe of probe.recipes) {
     if (recipe.type !== 'stylesheet') continue;
+    if (recipe.replacement) {
+      replacements.push([...roots, recipe]);
+      continue;
+    }
     // A named style-sheet set may consist of several files with the same title.
     const key = recipe.link.title.trim() ? recipe.link.title : recipe.link;
     const group = stylesheets.get(key) ?? [];
@@ -64,6 +80,7 @@ export function officialThemeCandidates(probe: OfficialThemeProbe): OfficialThem
     stylesheets.set(key, group);
   }
   return [
+    ...replacements,
     ...(roots.length ? [roots] : []),
     ...[...stylesheets.values()].map((group) => [...roots, ...group]),
   ];

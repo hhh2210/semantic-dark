@@ -4,7 +4,7 @@ const ROOT_THEME_ATTRIBUTES = ['class', 'style', ...THEME_ATTRIBUTES, ...BOOLEAN
 const STYLESHEET_ATTRIBUTES = [
   'content', 'disabled', 'href', 'media', 'name', 'rel', 'title', 'type',
 ] as const;
-const HEAD_THEME_ATTRIBUTES = ['class', 'style', ...STYLESHEET_ATTRIBUTES] as const;
+const HEAD_THEME_ATTRIBUTES = ['class', 'style', 'id', ...STYLESHEET_ATTRIBUTES] as const;
 const DOCUMENT_THEME_OPTIONS: MutationObserverInit = {
   childList: true, subtree: true, characterData: true,
   attributes: true, attributeOldValue: true, attributeFilter: [...STYLESHEET_ATTRIBUTES],
@@ -22,6 +22,7 @@ export class AuthoredThemeObserver {
   private observedHead: HTMLHeadElement | null = null;
   private observedBody: HTMLElement | null = null;
   private suspensionDepth = 0;
+  private waitingForPageContent = false;
 
   constructor(private readonly onChange: (stylesChanged: boolean, loadedStylesheet?: Element) => void) {}
 
@@ -38,7 +39,11 @@ export class AuthoredThemeObserver {
     this.observer = new MutationObserver((records) => {
       this.observeThemeContainers();
       const changes = records.filter(isAuthoredThemeMutation);
-      if (changes.length > 0) this.onChange(changes.some(stylesChanged));
+      if (changes.length > 0 || (this.waitingForPageContent && records.some(addsPageContent))) {
+        // One recheck per sample, even if hydration arrives in many batches.
+        this.waitingForPageContent = false;
+        this.onChange(changes.some(stylesChanged));
+      }
     });
     this.observer.observe(document, DOCUMENT_THEME_OPTIONS);
     this.observeThemeContainers();
@@ -47,12 +52,17 @@ export class AuthoredThemeObserver {
 
   stop(): void {
     this.suspensionDepth = 0;
+    this.waitingForPageContent = false;
     this.observer?.disconnect();
     this.observer = null;
     this.observedRoot = null;
     this.observedHead = null;
     this.observedBody = null;
     document.removeEventListener('load', this.notifyForLoadedStyle, true);
+  }
+
+  watchForPageContent(waiting: boolean): void {
+    this.waitingForPageContent = waiting;
   }
 
   suspend(): void {
@@ -102,12 +112,21 @@ export class AuthoredThemeObserver {
   }
 }
 
+function addsPageContent(record: MutationRecord): boolean {
+  return (record.type === 'characterData' || record.addedNodes.length > 0) &&
+    document.body?.contains(record.target) === true;
+}
+
 function isAuthoredThemeMutation(record: MutationRecord): boolean {
   if (record.type === 'characterData') {
     const style = record.target.parentElement?.closest('style');
     return style != null && !style.closest('[data-semantic-dark-sheet],[data-semantic-dark-ui]');
   }
   if (record.type === 'attributes') {
+    if (record.attributeName === 'id') {
+      return record.target instanceof HTMLLinkElement &&
+        (record.oldValue === '__css-map__' || record.target.id === '__css-map__');
+    }
     if (record.target instanceof Element &&
       record.target.closest('[data-semantic-dark-sheet],[data-semantic-dark-ui]')) return false;
     if (record.attributeName?.startsWith('data-semantic-dark-')) return false;

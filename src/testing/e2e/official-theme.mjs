@@ -91,6 +91,19 @@ export async function exerciseOfficialTheme({session, fixtureUrl, fixtureDir, ar
     }, {url, disabled});
   }
   try {
+    await check('an empty app shell activates its official theme after content arrives', async () => {
+      await load({markup: html.replace(/<main[\s\S]*?<\/main>/, '<div id="app"></div>')});
+      await decision('ambiguous');
+      await page.evaluate(() => {
+        const article = document.createElement('article');
+        article.textContent = 'The feed loaded.';
+        document.querySelector('#app').append(article);
+      });
+      const hydrated = await decision('official-dark');
+      assert.equal(hydrated.effectiveEnabled, false);
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(15, 17, 21)');
+    });
     await check('late loads of an ineffective owned stylesheet cannot replenish its budget', async () => {
       await load({markup: stylesheetMarkup, initialMode: 'off'});
       serve('/slow-inert.css', ':root {--inert-dark-candidate: loaded;}', {delayMs: 2300});

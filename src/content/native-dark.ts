@@ -62,7 +62,7 @@ export class NativeDarkDetector implements NativeThemeDetectorLike {
     const negotiatedDark = selectedSchemeIsDark(prefersDark);
     const declaredLight = selectedSchemeIsLight(prefersDark);
     const visual = sampleViewport(negotiatedDark);
-    return classifyNativeTheme({
+    const decision = classifyNativeTheme({
       forcedColors,
       negotiatedDark,
       ...visual,
@@ -71,6 +71,10 @@ export class NativeDarkDetector implements NativeThemeDetectorLike {
       visibleContent: hasVisibleContent(),
       rootDarkMarker: hasRootDarkMarker(),
     });
+    this.authoredThemeObserver?.watchForPageContent(
+      decision.kind === 'ambiguous' && !decision.evidence.visibleContent,
+    );
+    return decision;
   }
 
   start(onChange: (stylesChanged?: boolean, loadedStylesheet?: Element) => void): void {
