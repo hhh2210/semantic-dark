@@ -1,4 +1,4 @@
-import {gamutMapOklch, oklabToOklch} from './oklab';
+import {gamutMapOklch, linearSrgbToOklab, oklabToOklch} from './oklab';
 import {quantizeSrgb8} from './srgb';
 import {clamp01, normalizeHueDegrees, srgb, type SrgbColor} from './types';
 
@@ -42,6 +42,7 @@ export function parseCssColor(value: string): SrgbColor | null {
 
   if (name === 'rgb' || name === 'rgba') return parseRgb(body);
   if (name === 'hsl' || name === 'hsla') return parseHsl(body);
+  if (name === 'lab') return parseCieLab(body);
   if (name === 'oklab') return parseOklab(body);
   if (name === 'oklch') return parseOklch(body);
   if (name === 'color') return parseColorFunction(body);
@@ -109,6 +110,35 @@ function parseHsl(body: string): SrgbColor | null {
   const [red, green, blue] = hslSector(sector, chroma, x);
   const offset = lightness - chroma / 2;
   return srgb(red + offset, green + offset, blue + offset, alpha);
+}
+
+// CSS Color 4 Lab is CIE Lab with a D50 white point (distinct from OKLab).
+function parseCieLab(body: string): SrgbColor | null {
+  const split = splitChannels(body);
+  if (!split || split.channels.length !== 3 || body.includes(',')) return null;
+  const values = split.channels.map((token, index) => {
+    if (token === 'none') return 0;
+    if (!/[\d%]$/.test(token)) return null;
+    const value = parseFinite(token);
+    if (value === null) return null;
+    return index > 0 && token.endsWith('%') ? value * 1.25 : value;
+  });
+  const alpha = split.alpha === 'none' ? 0 : parseAlpha(split.alpha);
+  if (alpha === null || values.some(v => v === null)) return null;
+
+  const fy = (Math.min(100, Math.max(0, values[0]!)) + 16) / 116;
+  const inverse = (f: number) => f > 6 / 29 ? f ** 3 : (116 * f - 16) * 27 / 24389;
+  const x = (0.3457 / 0.3585) * inverse(fy + values[1]! / 500);
+  const y = inverse(fy);
+  const z = ((1 - 0.3457 - 0.3585) / 0.3585) * inverse(fy - values[2]! / 200);
+  // Bradford D50 -> D65 followed by the XYZ -> linear sRGB matrix.
+  const lab = linearSrgbToOklab({
+    r: 3.13413585 * x - 1.61738600 * y - 0.49066222 * z,
+    g: -0.97879548 * x + 1.91625438 * y + 0.03344287 * z,
+    b: 0.07195539 * x - 0.22897676 * y + 1.40538604 * z,
+    a: alpha,
+  });
+  return gamutMapOklch(oklabToOklch(lab));
 }
 
 function parseOklab(body: string): SrgbColor | null {

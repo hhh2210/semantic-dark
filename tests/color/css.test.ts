@@ -26,6 +26,14 @@ describe('CSS solid-color parsing', () => {
     expect(parsed!.a).toBeCloseTo(expected.a, 6);
   });
 
+  it('converts D50 Lab document colors to the same sRGB paint grid as the browser', () => {
+    expect(formatRgba8CssColor(parseCssColor('lab(8.30603 0.618205 -2.16572)')!))
+      .toBe('rgb(24 24 27)');
+    expect(formatRgba8CssColor(parseCssColor('lab(54.29% 64.65% 55.91% / 50%)')!))
+      .toBe('rgb(255 0 0 / 0.501961)');
+    expect(parseCssColor('lab(50deg 0 0)')).toBeNull();
+  });
+
   it('parses OKLab/OKLCH and rejects non-solid paints', () => {
     expect(parseCssColor('oklab(62.7955% 0.22486 0.12585)')!.r).toBeCloseTo(1, 3);
     expect(parseCssColor('oklch(62.7955% 0.25768 29.23)')!.r).toBeCloseTo(1, 3);
